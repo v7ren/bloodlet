@@ -1,0 +1,13 @@
+Package {
+    name: "bloodlet_clean"
+    caps: [.Fs, .Env, .Clock, .Random]
+    test_caps: [.Process, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["bloodlet_*", "GetDiskFreeSpaceExW"]
+        windows: Link {
+            c_sources: ["shell_win.c", "tree_win.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-D_CRT_SECURE_NO_WARNINGS"]
+            libs: ["ole32", "shell32", "advapi32", "ntdll"]
+        }
+    }
+}

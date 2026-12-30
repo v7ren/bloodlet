@@ -1,0 +1,4 @@
+dist/
+.blood-db/
+__pycache__/
+/*/package.lock

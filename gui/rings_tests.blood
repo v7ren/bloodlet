@@ -1,0 +1,133 @@
+namespace bloodlet_gui.tests
+
+fn dir(node: u32, size: u64, move kids: Vec<bloodlet_gui.rings.Folder>, move bits: Vec<bloodlet_gui.rings.Bit>) -> bloodlet_gui.rings.Folder {
+    bloodlet_gui.rings.Folder { node, size, kids: move kids, bits: move bits }
+}
+fn bit(node: u32, size: u64) -> bloodlet_gui.rings.Bit { bloodlet_gui.rings.Bit { node, size } }
+fn near(a: f64, b: f64) -> bool { (a - b).abs() < 0.000_001 }
+fn total(arcs: Vec<bloodlet_gui.rings.Arc>, ring: u64) -> f64 {
+    let sum = 0.0
+    for a in arcs { if a.ring == ring { sum += a.span } }
+    sum
+}
+fn at_middle(arcs: Vec<bloodlet_gui.rings.Arc>, a: bloodlet_gui.rings.Arc) -> bloodlet_gui.rings.Spot {
+    let r = (bloodlet_gui.rings.INNER[a.ring] + bloodlet_gui.rings.OUTER[a.ring]) / 2.0
+    let to = a.from + a.span / 2.0
+    bloodlet_gui.rings.spot(arcs, r * std.f64.cos(to), r * std.f64.sin(to))
+}
+
+/// projects 600 (app 400 with trash 300 deep inside, web 150 is trash, 50 of files), games 300, 100 of dust.
+fn drive() -> bloodlet_gui.rings.Folder {
+    let kids: Vec<bloodlet_gui.rings.Folder> = [
+        dir(2, 300, [], [])
+        dir(1, 600, [
+            dir(10, 400, [], [bit(100, 300)])
+            bloodlet_gui.rings.Folder { node: 11, size: 150, red: true }
+        ], [bit(100, 300), bit(11, 150)])
+    ]
+    for n in 0u32..100 { kids.push(dir(20 + n, 1, [], [])) }
+    dir(0, 1000, move kids, [bit(100, 300), bit(11, 150)])
+}
+
+test "rings: the angles add up, small folders become one arc, and the largest faces the list" {
+    let arcs = bloodlet_gui.rings.lay_out(drive())
+    assert near(total(arcs, 0), bloodlet_gui.rings.TAU)
+    // Only what holds trash is opened up.
+    assert near(total(arcs, 1), bloodlet_gui.rings.TAU * 0.6)
+    assert near(total(arcs, 2), bloodlet_gui.rings.TAU * 0.4)
+    assert arcs.filter({ a => a.ring == 0 }).len() == 3
+    assert arcs[0].what == (.Folder(1)) && near(arcs[0].from, 0.0 - arcs[0].span / 2.0)
+    let rest = arcs.filter({ a => a.what == (.Rest(0)) })
+    assert rest.len() == 1 && rest[0].size == 100
+    // Each arc starts where the one before it in its ring ended, or where its folder starts.
+    for a in arcs { assert at_middle(arcs, a) == (.On(a.what)) }
+}
+
+test "rings: trash is there however deep, once, and nothing is drawn inside it" {
+    let arcs = bloodlet_gui.rings.lay_out(drive())
+    let red: u64 = 0
+    for a in arcs { if a.what.is_red() { red += a.size } }
+    assert red == 450
+    assert bloodlet_gui.rings.stands_for(arcs, [105, 100, 50, 10, 1, 0]) is .Some(a) && a.what == (.Trash(100)) && a.ring == 2
+    // Too small for an arc: the folder around it stands for it.
+    assert bloodlet_gui.rings.stands_for(arcs, [77, 2, 0]) is .Some(a) && a.what == (.Folder(2))
+    assert bloodlet_gui.rings.stands_for(arcs, [500, 499]) is .None
+}
+
+test "rings: a little trash on a full drive is wide enough to see, inside its folder, and nothing overlaps" {
+    // 1 of trash two folders deep, and specks of it in another folder and in one that is too small for an arc.
+    let arcs = bloodlet_gui.rings.lay_out(dir(0, 1_000_000, [
+        dir(1, 600_000, [dir(10, 5_000, [], [bit(100, 1_500)]), dir(11, 595_000, [], [])], [bit(100, 1_500)])
+        dir(2, 399_990, [dir(20, 900, [], [bit(200, 1), bit(201, 2)])], [bit(200, 1), bit(201, 2)])
+        dir(3, 10, [], [bit(300, 3)])
+    ], [bit(100, 1_500), bit(200, 1), bit(201, 2), bit(300, 3)]))
+    let red = arcs.filter({ a => a.what.is_red() })
+    assert red.len() == 3
+    for a in red { assert a.span > 0.0189 }
+    assert red.any({ a => a.what == (.Trash(100)) && a.size == 1_500 }) && red.any({ a => a.what == (.SmallTrash(2)) && a.size == 3 })
+    assert near(total(arcs, 0), bloodlet_gui.rings.TAU)
+    let inner = arcs.find({ a => a.what == (.Folder(1)) }) ?? arcs[0]
+    let sum = 0.0
+    for a in arcs { if a.what is .Folder(10) | .Folder(11) | .Rest(1) { sum += a.span } }
+    assert near(sum, inner.span)
+    for a in arcs { assert at_middle(arcs, a) == (.On(a.what)) }
+}
+
+test "rings: many small trash folders add up to one red arc, also in small folders" {
+    let kids: Vec<bloodlet_gui.rings.Folder> = []
+    let bits: Vec<bloodlet_gui.rings.Bit> = []
+    for n in 0u32..500 {
+        kids.push(dir(1000 + n, 2, [], [bit(5000 + n, 1)]))
+        bits.push(bit(5000 + n, 1))
+    }
+    let arcs = bloodlet_gui.rings.lay_out(dir(0, 1000, move kids, move bits))
+    assert arcs.len() == 3
+    assert arcs[0].what == (.Rest(0)) && arcs[1].what == (.SmallTrash(0)) && arcs[1].size == 500 && arcs[1].ring == 1
+    assert bloodlet_gui.rings.stands_for(arcs, [5003, 1003, 0]) is .Some(a) && a.what == (.SmallTrash(0))
+}
+
+test "rings: a crowded drive stays within the strokes of a canvas" {
+    let kids: Vec<bloodlet_gui.rings.Folder> = []
+    let all: Vec<bloodlet_gui.rings.Bit> = []
+    for n in 0u32..30 {
+        let inner: Vec<bloodlet_gui.rings.Folder> = []
+        let bits: Vec<bloodlet_gui.rings.Bit> = []
+        for m in 0u32..12 {
+            let b = bit(100_000 + n * 100 + m, 60)
+            inner.push(dir(1000 + n * 100 + m, 100, [], [b]))
+            bits.push(b)
+            all.push(b)
+        }
+        kids.push(dir(1 + n, 1200, move inner, move bits))
+    }
+    let arcs = bloodlet_gui.rings.lay_out(dir(0, 36_000, move kids, move all))
+    assert arcs.len() > 60 && arcs.len() <= bloodlet_gui.rings.MOST
+    assert near(total(arcs, 0), bloodlet_gui.rings.TAU)
+}
+
+test "rings: an empty root, one folder, only files, and a root that is trash itself" {
+    assert bloodlet_gui.rings.lay_out(dir(0, 0, [], [])).is_empty()
+    let one = bloodlet_gui.rings.lay_out(dir(0, 50, [dir(1, 50, [], [])], []))
+    assert one.len() == 1 && near(one[0].span, bloodlet_gui.rings.TAU)
+    for x in [0.4f64, -0.4] { for y in [0.0f64, 0.1, -0.1] { assert bloodlet_gui.rings.spot(one, x, y) == (.On(.Folder(1))) } }
+    let files = bloodlet_gui.rings.lay_out(dir(0, 50, [], []))
+    assert files.len() == 1 && files[0].what == (.Rest(0))
+    let red = bloodlet_gui.rings.lay_out(bloodlet_gui.rings.Folder { node: 0, size: 9, red: true })
+    assert red.len() == 1 && red[0].what == (.Trash(0))
+}
+
+test "rings: the pointer at the borders" {
+    let arcs = bloodlet_gui.rings.lay_out(dir(0, 100, [dir(1, 50, [], []), dir(2, 50, [], [])], []))
+    let r = 0.45
+    // The first goes from straight up to straight down, on the right.
+    assert bloodlet_gui.rings.spot(arcs, 0.001, 0.0 - r) == (.On(.Folder(1)))
+    assert bloodlet_gui.rings.spot(arcs, -0.001, 0.0 - r) == (.On(.Folder(2)))
+    assert bloodlet_gui.rings.spot(arcs, 0.001, r) == (.On(.Folder(1)))
+    assert bloodlet_gui.rings.spot(arcs, -0.001, r) == (.On(.Folder(2)))
+    assert bloodlet_gui.rings.spot(arcs, 0.3135, 0.0) == .Middle
+    assert bloodlet_gui.rings.spot(arcs, 0.3137, 0.0) == (.On(.Folder(1)))
+    // The gap after a ring is still that ring.
+    assert bloodlet_gui.rings.spot(arcs, 0.5650, 0.0) == (.On(.Folder(1)))
+    assert bloodlet_gui.rings.spot(arcs, 0.5711, 0.0) == .Outside
+    assert bloodlet_gui.rings.spot(arcs, 1.1, 0.0) == .Outside
+}

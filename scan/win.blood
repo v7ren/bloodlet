@@ -1,0 +1,140 @@
+/// Directory listing through kernel32. Opens folders only, never files, so nothing here can
+/// make OneDrive download a file.
+namespace bloodlet_scan
+
+pub shareable extern service Kernel32 {
+    fn create_file(@ptr path: [u16], access: u32, share: u32, sec: u64, disp: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn read_dir(h: u64, class: u32, @ptr mut buf: [u8], size: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn close(h: u64) -> i32 = "CloseHandle"
+    fn last_error() -> u32 = "GetLastError"
+    fn full_path(@ptr path: [u16], cap: u32, @ptr mut out: [u16], file_part: u64) -> u32 = "GetFullPathNameW"
+    fn sleep(ms: u32) = "Sleep"
+}
+
+pub const BUF_BYTES: u64 = 65536
+
+const INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const ERROR_NO_MORE_FILES: u32 = 18
+const FILE_LIST_DIRECTORY: u32 = 1
+const SHARE_ALL: u32 = 7
+const OPEN_EXISTING: u32 = 3
+// BACKUP_SEMANTICS | OPEN_REPARSE_POINT | OPEN_NO_RECALL: a folder swapped for a junction after
+// it was listed is still not followed.
+const OPEN_FLAGS: u32 = 0x0230_0000
+const ID_BOTH_DIR_INFO: u32 = 10
+
+const ATTR_DIR: u32 = 0x10
+const ATTR_REPARSE: u32 = 0x400
+// OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
+const ATTR_REMOTE: u32 = 0x0044_1000
+
+/// One name in a folder. `at`/`units` locate its UTF-16 name in the listing buffer.
+@derive(Copy)
+pub struct Entry {
+    pub is_dir: bool
+    /// A folder the scan must not enter: a junction, a symlink, or a cloud folder whose
+    /// listing is not on this disk.
+    pub closed: bool
+    pub size: u64
+    pub alloc: u64
+    pub modified: i64
+    pub file_id: u64
+    pub at: u64
+    pub units: u64
+}
+
+/// FILETIME to Unix seconds.
+priv fn unix_seconds(ticks: u64) -> i64 { (ticks / 10_000_000).to_i64() - 11_644_473_600 }
+
+priv fn entry_at(b: [u8], p: u64) -> Entry {
+    let attrs = std.bytes.load_u32_le(b, p + 56)
+    let is_dir = attrs & ATTR_DIR != 0
+    let remote = attrs & ATTR_REMOTE != 0
+    // For a reparse point EaSize holds the tag. 0x9000_?01A is the cloud files family.
+    let link = attrs & ATTR_REPARSE != 0
+        && std.bytes.load_u32_le(b, p + 64) & 0xFFFF_0FFF != 0x9000_001A
+    // shortcut: 0 for a file `compact /exe` packed, as its data is in a stream the listing leaves out;
+    // ask for the real size of those if that ever hides much.
+    let alloc = std.bytes.load_u64_le(b, p + 48)
+    Entry {
+        is_dir,
+        closed: is_dir && (link || remote),
+        size: if remote { alloc } else { std.bytes.load_u64_le(b, p + 40) },
+        alloc,
+        modified: unix_seconds(std.bytes.load_u64_le(b, p + 24)),
+        file_id: std.bytes.load_u64_le(b, p + 96),
+        at: p + 104,
+        units: std.bytes.load_u32_le(b, p + 60).to_u64() / 2,
+    }
+}
+
+priv fn is_dot(b: [u8], e: Entry) -> bool {
+    e.units <= 2 && std.bytes.load_u16_le(b, e.at) == '.'
+        && (e.units == 1 || std.bytes.load_u16_le(b, e.at + 2) == '.')
+}
+
+/// Appends an entry's name to `out`.
+pub fn push_name(b: [u8], e: Entry, mut out: Vec<u16>) {
+    for i in 0..e.units { out.push(std.bytes.load_u16_le(b, e.at + i * 2)) }
+}
+
+/// Calls `each` for everything in the folder at `path` (verbatim, no NUL) and returns the
+/// Win32 error, 0 when the whole folder was read.
+pub fn each_entry(mut path: Vec<u16>, mut buf: Vec<u8>, each: ([u8], Entry) -> ()) -> u32 needs { Kernel32 } {
+    path.push(0)
+    let h = Kernel32.create_file(path.view_of(), FILE_LIST_DIRECTORY, SHARE_ALL, 0, OPEN_EXISTING, OPEN_FLAGS, 0)
+    let open_error: u32 = if h == INVALID_HANDLE { Kernel32.last_error() } else { 0 }
+    path.truncate(path.len() - 1)
+    if open_error != 0 { return open_error }
+    let size = buf.len().to_u32()
+    let error: u32 = loop {
+        if Kernel32.read_dir(h, ID_BOTH_DIR_INFO, mut buf.view_of_mut(), size) == 0 {
+            let e = Kernel32.last_error()
+            break if e == ERROR_NO_MORE_FILES { 0 } else { e }
+        }
+        let b: [u8] = buf.view_of()
+        let p: u64 = 0
+        while true {
+            let e = entry_at(b, p)
+            if !is_dot(b, e) { each(b, e) }
+            let next = std.bytes.load_u32_le(b, p).to_u64()
+            if next == 0 { break }
+            p += next
+        }
+    }
+    let _ = Kernel32.close(h)
+    error
+}
+
+/// The verbatim (`\\?\`) UTF-16 form of a path, which lifts the 260 character limit.
+/// Empty when Windows cannot parse the path.
+pub fn verbatim(path: str) -> Vec<u16> needs { Kernel32 } {
+    let given = std.utf16.utf8_to_utf16(path)
+    if path.is_empty() || given.contains(0) { return [] }
+    if path.starts_with("\\\\?\\") { return given }
+    // A bare "C:" would mean the current folder on C:.
+    if path.len() == 2 && path.ends_with(":") { given.push('\\') }
+    given.push(0)
+    let full: Vec<u16> = Vec.filled(32768, 0)
+    let n = Kernel32.full_path(given.view_of(), 32768, mut full.view_of_mut(), 0).to_u64()
+    if n == 0 || n >= 32768 { return [] }
+    full.truncate(n)
+    let unc = n > 1 && full[0] == '\\' && full[1] == '\\'
+    let out = std.utf16.utf8_to_utf16(if unc { "\\\\?\\UNC" } else { "\\\\?\\" })
+    let skip: u64 = if unc { 1 } else { 0 }
+    for i in skip..n { out.push(full[i]) }
+    // "C:\dir\" and "C:\dir" are one folder; "C:\" must keep its separator.
+    if out[out.len() - 1] == '\\' && out[out.len() - 2] != ':' { out.truncate(out.len() - 1) }
+    out
+}
+
+/// Text for a verbatim path. Keeps the `\\?\` when a part ends in a dot or a space, because
+/// Windows would otherwise strip it and open a different folder.
+pub fn display(path: [u16]) -> str {
+    let s = std.utf16.utf16_to_utf8_lossy(path)
+    let odd = s.ends_with(".") || s.ends_with(" ") || s.contains(".\\") || s.contains(" \\")
+    if odd || !s.starts_with("\\\\?\\") { return s }
+    if s.starts_with("\\\\?\\UNC\\") { return "\\\\${s[8..s.len()]}" }
+    if s.len() > 5 && s.byte(5) == ':' { return s[4..s.len()].clone() }
+    s
+}

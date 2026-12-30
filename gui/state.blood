@@ -1,0 +1,1642 @@
+/// The window's state and every change to it. `on` and `apply` are pure: work for the disk, Explorer
+/// or the clipboard is queued in `State.out`, which `main` drains.
+namespace bloodlet_gui
+
+pub const ROW_H: f32 = 26.0
+/// A row of the trash list has two lines.
+pub const TRASH_ROW_H: f32 = 54.0
+/// Most files listed under one open folder, and most folders a filter lists.
+pub const FILES_SHOWN: u64 = 200
+pub const MATCHES_SHOWN: u64 = 1000
+
+/// Folders kept in memory for all roots together, at about 200 bytes each.
+pub const KEPT_MOST: u64 = 5_000_000
+
+pub enum Out {
+    /// For the worker that scans whole roots. The next one is sent only when the last one ended.
+    Run(bloodlet_gui.data.Job)
+    /// For the worker that cleans and refreshes folders. `State.busy` until it ended.
+    Work(bloodlet_gui.data.Job)
+    /// For the worker that lists files and opens things, so that a scan does not hold them up.
+    Side(bloodlet_gui.data.Job)
+    /// Ends what was given to `Run`, and to `Work`.
+    Stop
+    Halt
+    Copy(str)
+}
+
+@derive(Copy, Eq)
+pub enum Busy { Idle, Refreshing, Checking, Cleaning, Stopping }
+
+@derive(Copy, Eq)
+pub enum Modal { None, Checking, Confirm, Cleaning, Results }
+
+/// `Trash` is the Cleaner page; the other two are the lists of the Tree page.
+@derive(Copy, Eq)
+pub enum Tab { Folders, Trash, Largest }
+
+/// What the pointer or the arrow keys are at on the Cleaner page.
+@derive(Copy, Eq)
+pub enum Over { Nothing, Row, Arc(bloodlet_gui.rings.What) }
+
+@derive(Copy, Eq)
+pub enum Col { Name, Dir, Size, Files, Date }
+
+/// What the right-click menu can do to the selected row.
+@derive(Copy, Eq)
+pub enum Act { Open, Reveal, Terminal, Copy, Refresh, Recycle, Delete }
+
+/// The open right-click menu: where it was asked for, and its highlighted item.
+@derive(Copy, Eq)
+pub struct Menu { pub x: f32, pub y: f32, pub at: u64 = 0 }
+
+/// One menu item; `why` says why it is unavailable, empty when it is not.
+pub struct Choice { pub act: Act, pub label: str, pub keys: str = "", pub why: str = "" }
+
+@derive(Copy, Eq)
+pub enum ListEv {
+    Down { x: f32, y: f32, twice: bool }
+    /// Right-click, in points from the list's corner.
+    Menu { x: f32, y: f32 }
+    /// The pointer moved over the trash list.
+    Hover { y: f32 }
+    Wheel { dy: f32 }
+    Key { key: ui.KeyIn, shift: bool, cmd: bool }
+}
+
+pub enum Msg {
+    /// Only wakes the loop so it reads the worker's events.
+    Tick
+    Drive(u64)
+    Path(ui.FieldChange)
+    Filter(ui.FieldChange)
+    /// What is typed in the path field.
+    Scan
+    /// The shown root, again.
+    Rescan
+    Stop
+    Tab(bloodlet_gui.Tab)
+    /// The Tree page, with the list it had last.
+    Tree
+    Over(bloodlet_gui.Over)
+    /// A click on the rings, and a right-click, in points from the window's corner.
+    Ring(bloodlet_gui.rings.Spot)
+    RingMenu { what: bloodlet_gui.rings.What, x: f32, y: f32 }
+    /// Shows the rings of the folder around the shown one.
+    Up
+    /// The next order of the trash list.
+    NextOrder
+    Sort(bloodlet_gui.Col)
+    CheckAll
+    /// `at` is where the list is in the window, in points.
+    List { ev: bloodlet_gui.ListEv, at: ui.Rect }
+    /// Scrollbar thumb dragged to this fraction of its travel.
+    Thumb { to: f32, h: f32 }
+    MenuKey(ui.KeyIn)
+    MenuClose
+    Act(bloodlet_gui.Act)
+    Ask
+    Confirm
+    Dismiss
+}
+
+@derive(Copy, Eq)
+pub enum Leaf {
+    Folder
+    /// Which of the folder's listed files.
+    File(u64)
+    /// How many files (or, for a filter, folders) are not shown.
+    More(u64)
+}
+
+/// A visible row of the tree. For a file, `node` and `parent` are both the folder that holds it.
+@derive(Copy, Eq)
+pub struct Row { pub node: u32, pub parent: u32, pub depth: u64, pub open: bool = false, pub leaf: Leaf = .Folder }
+
+/// `name` is what its row is called.
+pub struct Entry { pub item: bloodlet_gui.data.Trash, pub checked: bool = false, pub name: str = "" }
+
+/// A tab's list: selected row, scroll offset and sort order.
+@derive(Copy)
+pub struct Pane { pub sel: u64 = 0, pub scroll: f64 = 0.0, pub by: Col = .Size, pub down: bool = true }
+
+fn Pane.top(mut p: Pane) {
+    p.sel = 0
+    p.scroll = 0.0
+}
+
+/// A drive or typed folder with its last finished scan and all that is shown of it. It keeps them
+/// while another one is shown.
+/// shortcut: only in memory, because folders change while the window is closed; save them if a first
+/// scan ever takes too long.
+pub struct Root {
+    /// Empty before anything was picked.
+    pub path: str = ""
+    /// The finished scan: none or one. A `Vec` because taking it out of an `Option` can copy it.
+    pub tree: Vec<bloodlet_scan.Tree> = []
+    /// When that scan ended and how long it took, in monotonic nanoseconds.
+    pub at: u64 = 0
+    pub took: u64 = 0
+    /// Why there is none.
+    pub error: str = ""
+    /// The files of every folder that was opened, in display order, and the folders asked for.
+    pub listed: Map<u32, Vec<bloodlet_scan.FileInfo>> = Map.new()
+    pub asked: Set<u32> = Set.new()
+    /// The rows of the three tabs. The last two index `trash` and `big`, less what the filter hides.
+    pub rows: Vec<Row> = []
+    pub trash_rows: Vec<u64> = []
+    pub big_rows: Vec<u64> = []
+    /// The trash inside this root; before anything was scanned, all that was logged.
+    pub trash: Vec<Entry> = []
+    pub big: Vec<bloodlet_scan.BigFile> = []
+    pub folders: Pane = Pane {}
+    pub trashes: Pane = Pane {}
+    pub bigs: Pane = Pane {}
+    pub filter: ui.TextField = ui.TextField {}
+    /// The largest folders whose name matches the filter, and how many more there are.
+    pub hits: Vec<u32> = []
+    pub hits_more: u64 = 0
+    /// While there is a filter: the folders that were open before it.
+    pub before: Option<Set<u32>> = .None
+    /// The folder in the middle of the rings, by path because ids differ from scan to scan; empty is
+    /// the root itself. `middle` is its id, and `arcs` are the rings around it.
+    pub zoom: str = ""
+    pub middle: u32 = 0
+    pub arcs: Vec<bloodlet_gui.rings.Arc> = []
+    /// For each of `trash`, the closest other one it is inside of.
+    pub around: Vec<Option<u64>> = []
+}
+
+/// The scan under way; without a `root` there is none.
+pub struct Scan {
+    pub root: str = ""
+    pub files: u64 = 0
+    pub bytes: u64 = 0
+    pub started: u64 = 0
+    pub stopping: bool = false
+    /// Every folder was read; now it looks for the trash in them.
+    pub finding: bool = false
+    /// Deleted meanwhile, maybe after the scan had counted them.
+    pub gone: Vec<bloodlet_gui.data.Target> = []
+}
+
+pub struct State {
+    pub drives: Vec<bloodlet_gui.data.Drive> = []
+    pub path: ui.TextField = ui.TextField {}
+    /// The root on screen, and the others that were scanned or are waiting for it, the last shown last.
+    pub r: Root = Root {}
+    pub others: Vec<Root> = []
+    pub scan: Scan = Scan {}
+    /// Roots to scan after that.
+    pub queue: Vec<str> = []
+    /// What agents logged, for roots that were not scanned yet.
+    pub logged: Vec<bloodlet_gui.data.Trash> = []
+    /// What the other worker does.
+    pub busy: Busy = .Idle
+    /// Monotonic nanoseconds, refreshed by `main` before each turn.
+    pub now: u64 = 0
+    pub started: u64 = 0
+    /// Unix seconds and the local offset from UTC in seconds, set once by `main`.
+    pub today: i64 = 0
+    pub zone: i64 = 0
+    /// What came of the last action, shown beside the Scan button.
+    pub note: str = ""
+    pub tab: Tab = .Trash
+    /// The list the Tree page had last.
+    pub tree: Tab = .Folders
+    pub over: Over = .Nothing
+    pub menu: Option<Menu> = .None
+    pub guard: Option<bloodlet_clean.Guard> = .None
+    pub modal: Modal = .None
+    /// What the confirmation lists, each with its saved plan. Only these plans are carried out.
+    pub pending: Vec<bloodlet_gui.data.Check> = []
+    /// Set while a clean runs or its results show: the plans sent, in the order of `done`.
+    pub sent: Vec<bloodlet_gui.data.Check> = []
+    /// The path being refreshed, checked or cleaned.
+    pub cleaning: str = ""
+    /// Which item that is, of how many to check or clean.
+    pub cleaned: u64 = 0
+    pub asked: u64 = 0
+    pub freed: u64 = 0
+    pub done: Vec<bloodlet_clean.Outcome> = []
+    /// Which of `done` have nothing at their path any more, even when they failed half way.
+    pub gone: Vec<bool> = []
+    /// Interrupted deletions by hand: how many there are, and what came of finishing them.
+    pub unfinished: u64 = 0
+    pub recovered: Vec<bloodlet_clean.Outcome> = []
+    pub out: Vec<Out> = []
+    /// Where the keyboard focus belongs after an event took its place away; `main` passes it on.
+    pub refocus: Option<ui.Id> = .None
+}
+
+pub fn list_id() -> ui.Id { ui.key("root").child("main").child("list") }
+pub fn trash_id() -> ui.Id { ui.key("root").child("main").child("side").child("list") }
+fn State.list_id(s: State) -> ui.Id { if s.tab is .Trash { trash_id() } else { list_id() } }
+pub fn safe_id() -> ui.Id { ui.key("root").child("modal").child("panel").child("buttons").child("safe") }
+
+pub fn menu_id() -> ui.Id { ui.key("root").child("menu") }
+
+pub fn State.count(s: State) -> u64 {
+    match s.tab {
+        .Folders => s.r.rows.len()
+        .Trash => s.r.trash_rows.len()
+        .Largest => s.r.big_rows.len()
+    }
+}
+/// Where the open list is scrolled to. The trash list stops at whole rows, so that no text is cut.
+pub fn State.scroll(s: State, h: f32) -> f64 {
+    let row_h = s.row_h().to_f64()
+    let x = clamp_scroll(s.pos().scroll, s.count(), h, s.row_h())
+    if s.tab is .Trash { std.f64.round(x / row_h) * row_h } else { x }
+}
+fn State.row_h(s: State) -> f32 { if s.tab is .Trash { TRASH_ROW_H } else { ROW_H } }
+pub fn State.pos(s: State) -> Pane {
+    match s.tab {
+        .Folders => s.r.folders
+        .Trash => s.r.trashes
+        .Largest => s.r.bigs
+    }
+}
+fn State.set_pos(mut s: State, p: Pane) {
+    match s.tab {
+        .Folders => s.r.folders = p
+        .Trash => s.r.trashes = p
+        .Largest => s.r.bigs = p
+    }
+}
+
+/// Paths are compared in this form.
+fn key(path: str) -> str { if path.ends_with("\\") { std.text.lower(path) } else { "${std.text.lower(path)}\\" } }
+
+/// Whether `path` is `base` or below it.
+pub fn inside(path: str, base: str) -> bool { key(path).starts_with(key(base)) }
+
+/// Whether `path` is one of `bases`, which are keys, or below one.
+fn inside_any(path: str, bases: Set<str>) -> bool {
+    let k = key(path)
+    for i in 0..k.len() { if k.byte(i) == '\\' && bases.contains(k[0..i + 1].clone()) { return true } }
+    false
+}
+
+/// Adds up sizes, leaving out whatever is inside another of the paths.
+fn once(paths: Vec<(str, u64)>) -> u64 {
+    let all: Vec<(str, u64)> = []
+    for p in paths { all.push((key(p.0), p.1)) }
+    // Sorted, all that is inside a folder comes right after it.
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let sum: u64 = 0
+    let last: u64 = 0
+    for i in 0..all.len() {
+        if i > 0 && all[i].0.starts_with(all[last].0) { continue }
+        last = i
+        sum += all[i].1
+    }
+    sum
+}
+
+/// The size of all trash of this root.
+pub fn Root.trash_size(r: Root) -> u64 { r.sum({ _ => true }) }
+
+/// The size of the trash that `pick` wants, leaving out what is inside another one it wants. The
+/// window asks for this in every frame, so it goes by `around` and does not compare paths.
+fn Root.sum(r: Root, pick: fn(Entry) -> bool) -> u64 {
+    let sum: u64 = 0
+    for i in 0..r.trash.len() {
+        if !pick(r.trash[i]) { continue }
+        let out = r.around.get(i) ?? .None
+        while out is .Some(o) && !pick(r.trash[o]) { out = r.around[o] }
+        if out is .None { sum += r.trash[i].item.size }
+    }
+    sum
+}
+
+/// Finds the closest other trash around each one.
+fn Root.nest(mut r: Root) {
+    let all: Vec<(str, u64)> = []
+    for i in 0..r.trash.len() { all.push((key(r.trash[i].item.path), i)) }
+    // Sorted, all that is inside a folder comes right after it.
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    r.around = r.trash.map { _ => Option<u64>.None }
+    let open: Vec<u64> = []
+    for i in 0..all.len() {
+        while !open.is_empty() && !all[i].0.starts_with(all[open[open.len() - 1]].0) { open.truncate(open.len() - 1) }
+        if !open.is_empty() { r.around[all[i].1] = .Some(all[open[open.len() - 1]].1) }
+        open.push(i)
+    }
+}
+
+pub fn file_path(dir: str, name: str) -> str { if dir.ends_with("\\") { "$dir$name" } else { "$dir\\$name" } }
+
+/// How many trash rows are checked, and their total size.
+pub fn State.checked(s: State) -> (u64, u64) {
+    let n: u64 = 0
+    for e in s.r.trash { if e.checked { n += 1 } }
+    (n, s.r.sum({ e => e.checked }))
+}
+
+/// How many checked rows the filter hides. They are cleaned like the others.
+pub fn State.hidden(s: State) -> u64 {
+    let n = s.checked().0
+    for i in s.r.trash_rows { if s.r.trash[i].checked { n -= 1 } }
+    n
+}
+
+/// How much of the checked trash goes for good; the rest goes to the Recycle Bin. The plan has the last word.
+pub fn State.checked_for_good(s: State) -> u64 {
+    s.r.sum({ e => e.checked && e.item.found })
+}
+
+/// How many of the checked items may be cleaned, and their total size.
+pub fn State.cleanable(s: State) -> (u64, u64) {
+    let all: Vec<(str, u64)> = []
+    for c in s.pending { if !(c.item.action is .Refused) { all.push((c.item.path.clone(), c.item.size)) } }
+    (all.len(), once(all))
+}
+
+pub fn clamp_scroll(scroll: f64, n: u64, h: f32, row_h: f32) -> f64 {
+    let most = n.to_f64() * row_h.to_f64() - h.to_f64()
+    if most <= 0.0 || scroll < 0.0 { 0.0 } else if scroll > most { most } else { scroll }
+}
+
+fn move_to(mut p: Pane, row: u64, n: u64, h: f32, row_h: f32) {
+    if n == 0 { return }
+    p.sel = if row >= n { n - 1 } else { row }
+    let top = p.sel.to_f64() * row_h.to_f64()
+    let low = top + row_h.to_f64() - h.to_f64()
+    if p.scroll > top { p.scroll = top }
+    if p.scroll < low { p.scroll = low }
+    p.scroll = clamp_scroll(p.scroll, n, h, row_h)
+}
+
+/// The trash row at `i` of `trash`, as something to delete.
+fn Root.trash_target(r: Root, i: u64) -> bloodlet_gui.data.Target {
+    let t = r.trash[i].item.clone()
+    bloodlet_gui.data.Target { path: t.path, size: t.size, files: t.files }
+}
+
+/// The folder or file on the selected row, or the folder the pointer is at in the rings.
+pub fn State.target(s: State) -> Option<bloodlet_gui.data.Target> {
+    if s.tab is .Trash && s.over is .Arc(what) && !s.r.tree.is_empty() {
+        if !(what is .Folder(_) | .Trash(_)) || !s.r.tree[0].is_live(what.node()) { return .None }
+        let n = s.r.tree[0].node(what.node())
+        return .Some(bloodlet_gui.data.Target { path: s.r.tree[0].path(what.node()), size: n.alloc, files: n.files.to_u64() })
+    }
+    let at = s.pos().sel
+    if at >= s.count() { return .None }
+    match s.tab {
+        .Trash => .Some(s.r.trash_target(s.r.trash_rows[at]))
+        .Largest => {
+            let f = s.r.big[s.r.big_rows[at]].clone()
+            .Some(bloodlet_gui.data.Target { path: file_path(s.r.tree[0].path(f.dir), f.name), file: f.name, size: f.alloc, files: 1 })
+        }
+        .Folders => {
+            let r = s.r.rows[at]
+            let path = s.r.tree[0].path(r.node)
+            match r.leaf {
+                .Folder => {
+                    let n = s.r.tree[0].node(r.node)
+                    .Some(bloodlet_gui.data.Target { path, size: n.alloc, files: n.files.to_u64() })
+                }
+                .File(i) => {
+                    let f = s.r.file(r.node, i)
+                    .Some(bloodlet_gui.data.Target { path: file_path(path, f.name), file: f.name, size: f.alloc, files: 1 })
+                }
+                .More(_) => .None
+            }
+        }
+    }
+}
+
+/// File `i` of the open folder `node`.
+pub fn Root.file(r: Root, node: u32, i: u64) -> bloodlet_scan.FileInfo {
+    let .Some(files) = r.listed.get_view(node) else { return bloodlet_scan.FileInfo { name: "", size: 0, alloc: 0, modified: 0 } }
+    files[i].clone()
+}
+
+/// Why `act` cannot be done to the selected row right now, empty when it can.
+pub fn State.why_not(s: State, act: Act) -> str {
+    let .Some(t) = s.target() else { return "Nothing is selected" }
+    match act {
+        .Open => if bloodlet_gui.data.runs(t.file) { bloodlet_gui.data.NEVER_RUN } else { "" }
+        .Terminal => if t.file.is_empty() { "" } else { "Not a folder" }
+        .Reveal | .Copy => ""
+        .Refresh => if !(s.busy is .Idle) { "Wait until bloodlet is done" } else if s.r.tree.is_empty() { "Scan it first" } else if inside(t.path, s.scan.root) && !s.scan.root.is_empty() {
+            // That scan may have read the folder already, and would put its older numbers back.
+            "Wait until ${s.scan.root} is scanned"
+        } else { "" }
+        .Recycle | .Delete => {
+            if !(s.busy is .Idle) { return "Wait until bloodlet is done" }
+            if s.guard is .Some(g) && g.objection(t.path) is .Some(why) { return "Protected: ${why.split(": ")[0]}" }
+            ""
+        }
+    }
+}
+
+/// The menu for the selected row.
+pub fn State.choices(s: State) -> Vec<Choice> {
+    let folder = s.target() is .Some(t) && t.file.is_empty()
+    let out: Vec<Choice> = []
+    for act in [Act.Open, .Reveal, .Terminal, .Copy, .Refresh, .Recycle, .Delete] {
+        if act is .Terminal && !folder || act is .Refresh && !(folder && !s.r.tree.is_empty()) { continue }
+        let (label, keys) = match act {
+            .Open => ("Open", "")
+            .Reveal => ("Show in Explorer", "")
+            .Terminal => ("Open in Terminal", "")
+            .Copy => ("Copy path", "Ctrl+C")
+            .Refresh => ("Refresh this folder", "Ctrl+R")
+            .Recycle => ("Move to Recycle Bin", "Del")
+            .Delete => ("Delete permanently", "Shift+Del")
+        }
+        out.push(Choice { act, label, keys, why: s.why_not(act) })
+    }
+    out
+}
+
+fn act_on(mut s: State, act: Act) {
+    let why = s.why_not(act)
+    if !why.is_empty() {
+        s.note = move why
+        return
+    }
+    let .Some(t) = s.target() else { return }
+    match act {
+        .Open => s.out.push(.Side(.Open { path: t.path, folder: t.file.is_empty() }))
+        .Reveal => s.out.push(.Side(.Reveal { path: t.path }))
+        .Terminal => s.out.push(.Side(.Terminal { dir: t.path }))
+        .Copy => s.out.push(.Copy(t.path))
+        .Refresh => refresh(mut s, if t.file.is_empty() { t.path.clone() } else { t.dir() })
+        .Recycle => ask(mut s, [t], .Some(.Recycle))
+        .Delete => ask(mut s, [t], .Some(.Permanent))
+    }
+}
+
+/// Scans one folder of the shown root again.
+fn refresh(mut s: State, dir: str) {
+    let live = s.r.tree[0].node(0).dirs + 1
+    // A refresh leaves what it replaced in the tree; a new scan of the root gets rid of all that.
+    if s.r.tree[0].find(dir) == .Some(0) || s.r.tree[0].len() > 2 * live + 1000 {
+        request(mut s, s.r.path.clone())
+        return
+    }
+    s.busy = .Refreshing
+    s.started = s.now
+    s.cleaning = dir.clone()
+    s.out.push(.Work(.Refresh { root: s.r.tree[0].name(0), dir: dir.clone() }))
+}
+
+/// Has the worker look at `items` before the confirmation shows what would happen to them.
+fn ask(mut s: State, move items: Vec<bloodlet_gui.data.Target>, hand: Option<bloodlet_clean.ByHand>) {
+    s.pending = []
+    s.busy = .Checking
+    s.modal = .Checking
+    s.cleaning = ""
+    s.cleaned = 0
+    s.asked = items.len()
+    s.out.push(.Work(.Check { items: move items, hand }))
+}
+
+/// Opens or closes a folder row. Closing forgets which of its subfolders were open.
+pub fn Root.toggle(mut r: Root, at: u64, mut out: Vec<Out>) {
+    if at >= r.rows.len() || !(r.rows[at].leaf is .Folder) || !r.has_content(r.rows[at].node) { return }
+    r.rows[at].open = !r.rows[at].open
+    r.relist(mut out)
+}
+
+pub fn Root.has_content(r: Root, id: u32) -> bool {
+    let n = r.tree[0].node(id)
+    n.dirs > 0 || n.files > 0
+}
+
+/// Whether `a` goes above `b`, for the keys the two orders share.
+fn by<T: std.Ord>(a: T, b: T, down: bool) -> std.Ordering { if down { b.cmp(a) } else { a.cmp(b) } }
+
+/// Folders in the order the tree is sorted in.
+fn Root.in_order(r: Root, ids: [u32]) -> Vec<u32> {
+    let p = r.folders
+    if p.by is .Name {
+        let named: Vec<(str, u32)> = Vec.with_capacity(ids.len())
+        for id in ids { named.push((std.text.lower(r.tree[0].name(id)), id)) }
+        named.sort_by { a, b => by(a.0, b.0, p.down) }
+        return named.map { n => n.1 }
+    }
+    let keyed: Vec<(i64, u32)> = Vec.with_capacity(ids.len())
+    for id in ids {
+        let n = r.tree[0].node(id)
+        keyed.push((match p.by {
+            .Files => n.files.to_i64()
+            .Date => n.modified
+            _ => n.alloc.to_i64()
+        }, id))
+    }
+    keyed.sort_by { a, b => by(a.0, b.0, p.down) }
+    keyed.map { k => k.1 }
+}
+
+fn sort_files(mut files: Vec<bloodlet_scan.FileInfo>, p: Pane) {
+    match p.by {
+        .Name => files.sort_by { a, b => by(std.text.lower(a.name), std.text.lower(b.name), p.down) }
+        .Date => files.sort_by { a, b => by(a.modified, b.modified, p.down) }
+        _ => files.sort_by { a, b => by(a.alloc, b.alloc, p.down) }
+    }
+}
+
+/// Lays the rows out again from the tree, keeping what is open and selected.
+fn Root.relist(mut r: Root, mut out: Vec<Out>) {
+    let open: Set<u32> = Set.new()
+    for w in r.rows { if w.open { open.insert(w.node) } }
+    if r.need().is_empty() {
+        if r.before is .Some(was) { open = was.clone() }
+        r.before = .None
+    } else if r.before.is_none() { r.before = .Some(open.clone()) }
+    let picked = if r.folders.sel < r.rows.len() { r.rows[r.folders.sel] } else { Row { node: 0, parent: 0, depth: 0 } }
+    r.lay_out(open, picked, mut out)
+}
+
+/// Rows for the filter's matches, or else for the root, with the folders in `open` open. Asks for
+/// the files of open folders that were not asked for yet. The picked row stays where it was in the window.
+fn Root.lay_out(mut r: Root, open: Set<u32>, picked: Row, mut out: Vec<Out>) {
+    if r.tree.is_empty() { return }
+    let rows: Vec<Row> = Vec.with_capacity(r.rows.len())
+    let todo: Vec<Row> = []
+    if r.need().is_empty() { todo.push(Row { node: 0, parent: 0, depth: 0 }) } else {
+        if r.hits_more > 0 { todo.push(Row { node: 0, parent: 0, depth: 0, leaf: .More(r.hits_more) }) }
+        let hits = r.in_order(r.hits.view_of())
+        for back in 1..=hits.len() {
+            let id = hits[hits.len() - back]
+            todo.push(Row { node: id, parent: if id == 0 { 0 } else { r.tree[0].node(id).parent }, depth: 0 })
+        }
+    }
+    let was = r.folders.sel
+    while todo.try_pop() is .Some(w) {
+        if w.node == picked.node && w.leaf == picked.leaf { r.folders.sel = rows.len() }
+        let opened = w.leaf is .Folder && open.contains(w.node) && r.has_content(w.node)
+        rows.push(Row { open: opened, ..w })
+        if !opened { continue }
+        let inner = Row { node: w.node, parent: w.node, depth: w.depth + 1 }
+        if r.asked.insert(w.node) { out.push(.Side(.Files { dir: r.tree[0].path(w.node) })) }
+        if r.listed.get_view(w.node) is .Some(files) {
+            let n = std.num.min(files.len(), FILES_SHOWN)
+            if files.len() > n { todo.push(Row { leaf: .More(files.len() - n), ..inner }) }
+            for back in 1..=n { todo.push(Row { leaf: .File(n - back), ..inner }) }
+        }
+        let kids = r.in_order(r.tree[0].children(w.node))
+        for back in 1..=kids.len() { todo.push(Row { node: kids[kids.len() - back], ..inner }) }
+    }
+    if r.folders.sel >= rows.len() { r.folders.sel = rows.len().saturating_sub(1) }
+    let scroll = r.folders.scroll + (r.folders.sel.to_f64() - was.to_f64()) * ROW_H.to_f64()
+    r.folders.scroll = if scroll < 0.0 { 0.0 } else { scroll }
+    r.rows = move rows
+}
+
+/// The filter's text as names are compared: ASCII case ignored.
+fn Root.need(r: Root) -> str { std.text.lower(r.filter.value.trim()) }
+
+/// Applies the filter to all three tabs, after it or what it looks at changed.
+pub fn Root.refilter(mut r: Root, mut out: Vec<Out>) {
+    let need = r.need()
+    r.nest()
+    r.trash_rows = []
+    for i in 0..r.trash.len() { if std.text.lower(r.trash[i].item.path).contains(need) { r.trash_rows.push(i) } }
+    r.big_rows = []
+    for i in 0..r.big.len() { if std.text.lower(r.big[i].name).contains(need) { r.big_rows.push(i) } }
+    r.trashes.sel = std.num.min(r.trashes.sel, r.trash_rows.len().saturating_sub(1))
+    r.bigs.sel = std.num.min(r.bigs.sel, r.big_rows.len().saturating_sub(1))
+    r.hits = []
+    r.hits_more = 0
+    if r.tree.is_empty() { return }
+    if !need.is_empty() {
+        let all: Vec<(u64, u32)> = []
+        for id in 1..r.tree[0].len() {
+            if r.tree[0].is_live(id) && std.text.lower(r.tree[0].name(id)).contains(need) { all.push((r.tree[0].node(id).alloc, id)) }
+        }
+        all.sort_unstable_by { a, b => b.0.cmp(a.0) }
+        r.hits_more = all.len().saturating_sub(MATCHES_SHOWN)
+        all.truncate(MATCHES_SHOWN)
+        r.hits = all.map { a => a.1 }
+    }
+    r.relist(mut out)
+}
+
+/// Lays the rings out again, after a change of the tree, the trash or the folder in the middle.
+fn Root.ring(mut r: Root) {
+    r.middle = 0
+    r.arcs = []
+    if r.tree.is_empty() {
+        r.zoom = ""
+        return
+    }
+    // What is gone gives way to the folder it was in.
+    while !r.zoom.is_empty() {
+        if r.tree[0].find(r.zoom) is .Some(id) {
+            r.middle = id
+            break
+        }
+        r.zoom = std.path.parent_in(.Windows, r.zoom) ?? ""
+    }
+    if r.middle == 0 { r.zoom = "" }
+    let red: Set<u32> = Set.new()
+    for e in r.trash { if e.item.node is .Some(id) { red.insert(id) } }
+    // What each folder on the way up from trash to the middle holds of it.
+    // `below` has where in `bits` that is.
+    let below: Map<u32, u64> = Map.new()
+    let bits: Vec<Vec<bloodlet_gui.rings.Bit>> = []
+    for id in red.items() {
+        let way = r.way(id)
+        let .Some(end) = way.find_index({ n => n == r.middle }) else { continue }
+        way.truncate(end + 1)
+        // Inside other trash it is counted there.
+        if way.view_of()[1..].any({ n => red.contains(n) }) { continue }
+        for n in way.view_of()[1..] {
+            let at = below.lookup(n) ?? bits.len()
+            if at == bits.len() {
+                below.insert(n, at)
+                bits.push([])
+            }
+            bits[at].push(bloodlet_gui.rings.Bit { node: id, size: r.tree[0].node(id).alloc })
+        }
+    }
+    r.arcs = bloodlet_gui.rings.lay_out(r.branch(r.middle, 2, red, below, bits))
+}
+
+/// The one folder that holds at least 95% of the folder `id`, if there is one.
+fn Root.nearly_all(r: Root, id: u32) -> Option<u32> {
+    let all = r.tree[0].node(id).alloc
+    for c in r.tree[0].children(id) { if all > 0 && r.tree[0].node(c).alloc * 20 >= all * 19 { return .Some(c) } }
+    .None
+}
+
+/// The folders to draw for what is in `id`. One with trash that is nearly all one folder would only
+/// repeat that ring, so what is in it takes its place: "Users/me" instead of "Users".
+fn Root.kids(r: Root, id: u32, red: Set<u32>, below: Map<u32, u64>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let todo = r.tree[0].children(id).to_vec()
+    while todo.try_pop() is .Some(k) {
+        if below.contains(k) && r.nearly_all(k) is .Some(c) && !red.contains(c) { todo.append_copy(r.tree[0].children(k).to_vec()) } else { out.push(k) }
+    }
+    out
+}
+
+/// What the folder `id` is called in the rings, with the folders that gave way to it.
+pub fn State.arc_name(s: State, id: u32) -> str {
+    let name = s.r.tree[0].name(id)
+    let first: str = ""
+    let n: u64 = 0
+    let up = s.r.tree[0].node(id).parent
+    while up != 0 && up != s.r.middle && !s.r.arcs.any({ a => a.what == (.Folder(up)) }) {
+        first = s.r.tree[0].name(up)
+        n += 1
+        up = s.r.tree[0].node(up).parent
+    }
+    if n == 0 { name } else if n == 1 { "$first/$name" } else { "$first/…/$name" }
+}
+
+/// The folder `id` with `depth` levels of what is in it.
+fn Root.branch(r: Root, id: u32, depth: u64, red: Set<u32>, below: Map<u32, u64>, bits: Vec<Vec<bloodlet_gui.rings.Bit>>) -> bloodlet_gui.rings.Folder {
+    let kids: Vec<bloodlet_gui.rings.Folder> = []
+    if depth > 0 { for k in r.kids(id, red, below) { kids.push(r.branch(k, depth - 1, red, below, bits)) } }
+    bloodlet_gui.rings.Folder { node: id, size: r.tree[0].node(id).alloc, red: red.contains(id), kids: move kids, bits: if below.lookup(id) is .Some(at) { bits[at].clone() } else { [] } }
+}
+
+/// The folder `id` and those above it, up to the root.
+pub fn Root.way(r: Root, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = [id]
+    let at = id
+    while at != 0 {
+        at = r.tree[0].node(at).parent
+        out.push(at)
+    }
+    out
+}
+
+/// What is open and selected in the Folders tab, by path: ids differ from scan to scan.
+struct Kept {
+    open: Vec<(str, Vec<bloodlet_scan.FileInfo>)> = []
+    sel: str = ""
+    file: str = ""
+    pane: Pane
+}
+
+fn Root.keep(r: Root) -> Kept {
+    let k = Kept { pane: r.folders }
+    // Seen for the first time, only the root is open.
+    if r.tree.is_empty() { k.open.push((r.path.clone(), [])) }
+    for i in 0..r.rows.len() {
+        let w = r.rows[i]
+        if w.open { k.open.push((r.tree[0].path(w.node), r.listed.lookup(w.node) ?? [])) }
+        if i != r.folders.sel { continue }
+        k.sel = r.tree[0].path(w.node)
+        if w.leaf is .File(f) { k.file = r.file(w.node, f).name }
+    }
+    k
+}
+
+/// Shows a changed tree as the last one was shown. What was selected and is gone gives way to the
+/// folder it was in.
+fn Root.restore(mut r: Root, k: Kept, mut out: Vec<Out>) {
+    r.rows = []
+    // shortcut: a refresh under a filter leaves only the root open after it, keep the paths of `before` when that annoys.
+    if !r.need().is_empty() {
+        let root: Set<u32> = Set.new()
+        root.insert(0)
+        r.before = .Some(move root)
+    }
+    // The old file lists stay up until the new ones arrive.
+    r.listed = Map.new()
+    r.asked = Set.new()
+    r.big = r.tree[0].largest().to_vec()
+    sort_big(mut r)
+    r.ring()
+    r.refilter(mut out)
+    let open: Set<u32> = Set.new()
+    for o in k.open {
+        let .Some(id) = r.tree[0].find(o.0) else { continue }
+        open.insert(id)
+        if !o.1.is_empty() { r.listed.insert(id, o.1.clone()) }
+    }
+    let picked = Row { node: 0, parent: 0, depth: 0 }
+    let at = k.sel.clone()
+    while !at.is_empty() {
+        if r.tree[0].find(at) is .Some(id) {
+            picked.node = id
+            if at == k.sel && !k.file.is_empty() && r.listed.get_view(id) is .Some(files) {
+                if files.find_index({ f => f.name == k.file }) is .Some(i) { picked.leaf = .File(i) }
+            }
+            break
+        }
+        at = std.path.parent_in(.Windows, at) ?? ""
+    }
+    r.folders = k.pane
+    r.lay_out(open, picked, mut out)
+}
+
+/// Follows a change of the tree that left the ids alone.
+fn Root.tidy(mut r: Root, mut out: Vec<Out>) {
+    let kept: Vec<Entry> = []
+    for e in move std.mem.take(mut r.trash) {
+        let t = e.item.clone()
+        if t.node is .Some(id) {
+            if !r.tree[0].is_live(id) { continue }
+            let n = r.tree[0].node(id)
+            t.size = n.alloc
+            t.files = n.files.to_u64()
+            t.modified = n.modified
+        }
+        kept.push(Entry { item: move t, checked: e.checked, name: e.name.clone() })
+    }
+    r.trash = move kept
+    r.big = r.tree[0].largest().to_vec()
+    sort_big(mut r)
+    r.ring()
+    r.refilter(mut out)
+}
+
+/// Shows the first or a newer scan of this root.
+fn Root.land(mut r: Root, move tree: bloodlet_scan.Tree, move trash: Vec<bloodlet_gui.data.Trash>, now: u64, took: u64, mut out: Vec<Out>) {
+    let k = r.keep()
+    r.tree = []
+    r.tree.push(move tree)
+    r.at = now
+    r.took = took
+    r.error = ""
+    r.set_trash(move trash)
+    r.restore(k, mut out)
+}
+
+/// Puts a newer scan of the folder `dir` in its place, if this root holds it.
+fn Root.graft(mut r: Root, dir: str, sub: bloodlet_scan.Tree, trash: Vec<bloodlet_gui.data.Trash>, now: u64, mut out: Vec<Out>) {
+    if r.tree.is_empty() { return }
+    let .Some(id) = r.tree[0].find(dir) else { return }
+    let k = r.keep()
+    let shift = r.tree[0].graft(id, sub)
+    if id == 0 { r.at = now }
+    let items: Vec<bloodlet_gui.data.Trash> = []
+    let taken: Set<u32> = Set.new()
+    for e in r.trash {
+        let .Some(node) = e.item.node else { continue }
+        if node == id || !r.tree[0].is_live(node) { continue }
+        if e.item.found { taken.insert(node) }
+        items.push(e.item.clone())
+    }
+    for t in trash {
+        let .Some(node) = t.node else { continue }
+        let here = if node == 0 { id } else { node + shift }
+        // As in a scan of the whole root, trash inside other trash is no row of its own.
+        if !bloodlet_gui.data.is_inside(r.tree[0], here, taken) { items.push(bloodlet_gui.data.Trash { node: .Some(here), ..t.clone() }) }
+    }
+    for t in mut items {
+        let .Some(node) = t.node else { continue }
+        t.size = r.tree[0].node(node).alloc
+        t.files = r.tree[0].node(node).files.to_u64()
+    }
+    r.set_trash(move items)
+    r.restore(k, mut out)
+}
+
+/// Takes in what a folder holds now, itself.
+fn Root.take_files(mut r: Root, dir: str, files: Vec<bloodlet_scan.FileInfo>, read: bool, mut out: Vec<Out>) {
+    if r.tree.is_empty() { return }
+    let .Some(id) = r.tree[0].find(dir) else { return }
+    let changed = read && r.tree[0].set_files(id, files)
+    if r.asked.contains(id) {
+        let list = files.clone()
+        sort_files(mut list, r.folders)
+        // The selected file keeps its row by name.
+        let at = r.folders.sel
+        if at < r.rows.len() && r.rows[at].node == id && r.rows[at].leaf is .File(i) {
+            let name = r.file(id, i).name
+            if list.find_index({ f => f.name == name }) is .Some(now) { r.rows[at].leaf = .File(now) }
+        }
+        r.listed.insert(id, move list)
+    }
+    if changed { r.tidy(mut out) } else if r.asked.contains(id) { r.relist(mut out) }
+}
+
+/// Takes what is gone from the disk out of this root; `keys` are the same paths. A deleted file only
+/// leaves the lists here; `take_files` corrects the totals.
+fn Root.forget(mut r: Root, gone: Vec<bloodlet_gui.data.Target>, keys: Set<str>, mut out: Vec<Out>) {
+    r.trash.retain { e => !inside_any(e.item.path, keys) }
+    if inside_any(r.path, keys) { r.tree = [] }
+    if r.tree.is_empty() {
+        r.rows = []
+        r.big = []
+        r.ring()
+        r.refilter(mut out)
+        return
+    }
+    for t in gone {
+        if t.file.is_empty() {
+            if r.tree[0].find(t.path) is .Some(id) { r.tree[0].remove(id) }
+        } else if r.tree[0].find(t.dir()) is .Some(id) && r.listed.lookup(id) is .Some(files) {
+            files.retain { f => f.name != t.file }
+            r.listed.insert(id, move files)
+        }
+    }
+    r.tidy(mut out)
+}
+
+fn sort_trash(mut r: Root) {
+    let p = r.trashes
+    match p.by {
+        .Name => r.trash.sort_by { a, b => by(std.text.lower(a.name), std.text.lower(b.name), p.down) }
+        // The column shows ages, so the oldest is the largest.
+        .Date => r.trash.sort_by { a, b => by(b.item.modified, a.item.modified, p.down) }
+        _ => r.trash.sort_by { a, b => by(a.item.size, b.item.size, p.down) }
+    }
+}
+
+fn sort_big(mut r: Root) {
+    let p = r.bigs
+    if p.by is .Dir {
+        let named: Vec<(str, bloodlet_scan.BigFile)> = []
+        for f in move std.mem.take(mut r.big) { named.push((std.text.lower(r.tree[0].path(f.dir)), f.clone())) }
+        named.sort_by { a, b => by(a.0, b.0, p.down) }
+        r.big = named.map { n => n.1.clone() }
+        return
+    }
+    match p.by {
+        .Name => r.big.sort_by { a, b => by(std.text.lower(a.name), std.text.lower(b.name), p.down) }
+        .Date => r.big.sort_by { a, b => by(a.modified, b.modified, p.down) }
+        _ => r.big.sort_by { a, b => by(a.alloc, b.alloc, p.down) }
+    }
+}
+
+/// Sorts the open tab by `col`; again by the same column turns it around.
+fn sort(mut s: State, col: Col) {
+    let p = s.pos()
+    p.down = if p.by == col { !p.down } else { col is .Size | .Files | .Date }
+    p.by = col
+    p.top()
+    s.set_pos(p)
+    match s.tab {
+        .Folders => {
+            for id in s.r.listed.keys() {
+                if s.r.listed.lookup(id) is .Some(files) {
+                    sort_files(mut files, p)
+                    s.r.listed.insert(id, move files)
+                }
+            }
+            s.r.relist(mut s.out)
+            s.r.folders.top()
+        }
+        .Trash => {
+            sort_trash(mut s.r)
+            s.r.refilter(mut s.out)
+        }
+        .Largest => {
+            sort_big(mut s.r)
+            s.r.refilter(mut s.out)
+        }
+    }
+}
+
+/// Whether trash starts checked: only build trash nobody used lately. What a person or an agent logged is left to look at first.
+fn starts_checked(t: bloodlet_gui.data.Trash) -> bool { t.found && t.logged_by.is_empty() && !t.recent }
+
+/// Names each row by its last two folders. Where others have the same two, the closest folder above
+/// that tells them apart goes before them: "app/src-tauri/target", "app/…/src/target".
+fn name_rows(mut all: Vec<Entry>) {
+    let parts = all.map { e => e.item.path.split("\\") }
+    let left: Vec<u64> = []
+    for i in 0..all.len() { left.push(i) }
+    let deep: u64 = 2
+    while !left.is_empty() {
+        let tails: Vec<str> = []
+        let seen: Map<str, u64> = Map.new()
+        for i in left {
+            let p: view Vec<str> = parts[i]
+            let tail = std.text.lower(std.text.join(p.slice(p.len().saturating_sub(deep), p.len()), "\\"))
+            seen.insert(tail.clone(), (seen.lookup(tail) ?? 0) + 1)
+            tails.push(move tail)
+        }
+        let next: Vec<u64> = []
+        for at in 0..left.len() {
+            let i = left[at]
+            let p: view Vec<str> = parts[i]
+            let n = p.len()
+            if deep >= n { all[i].name = all[i].item.path.clone() } else if (seen.lookup(tails[at]) ?? 0) > 1 { next.push(i) } else {
+                let end = "${p[n - 2]}/${p[n - 1]}"
+                all[i].name = if deep == 2 { end } else if deep == 3 { "${p[n - 3]}/$end" } else { "${p[n - deep]}/…/$end" }
+            }
+        }
+        left = move next
+        deep += 1
+    }
+}
+
+/// Replaces the trash; what was selected and is still there stays so, and so does every choice.
+/// shortcut: a choice belongs to the shown root, so another root with the same folder starts it anew;
+/// look in the other roots too if people scan a folder and its drive side by side.
+fn Root.set_trash(mut r: Root, move items: Vec<bloodlet_gui.data.Trash>) {
+    let chosen: Map<str, bool> = Map.new()
+    // Only what somebody changed: what started checked may be merely logged by now.
+    for e in r.trash { if e.checked != starts_checked(e.item) { chosen.insert(key(e.item.path), e.checked) } }
+    let sel = if r.trashes.sel < r.trash_rows.len() { key(r.trash[r.trash_rows[r.trashes.sel]].item.path) } else { "" }
+    r.trash = []
+    for t in move items {
+        let checked = chosen.lookup(key(t.path)) ?? starts_checked(t)
+        r.trash.push(Entry { item: move t, checked })
+    }
+    name_rows(mut r.trash)
+    sort_trash(mut r)
+    let need = r.need()
+    let at: u64 = 0
+    for e in r.trash {
+        if !std.text.lower(e.item.path).contains(need) { continue }
+        if key(e.item.path) == sel { r.trashes.sel = at }
+        at += 1
+    }
+}
+
+/// The logged trash inside a root that was not scanned yet.
+fn State.logged_in(s: State, root: str) -> Vec<bloodlet_gui.data.Trash> {
+    let out: Vec<bloodlet_gui.data.Trash> = []
+    for t in s.logged { if root.is_empty() || inside(t.path, root) { out.push(t.clone()) } }
+    out
+}
+
+/// A typed path in the form roots are kept in.
+fn root_of(typed: str) -> str {
+    let root = typed.trim().replace("/", "\\")
+    // To Windows a bare "C:" is the current folder on C:, not the drive.
+    if root.ends_with(":") { root.push("\\") }
+    if std.path.parse_win_prefix(root).kind is .DriveAbs { root = std.path.normalize_in(.Windows, root) }
+    root
+}
+
+/// Whether both are the same root. No root is the same as none.
+fn same(a: str, b: str) -> bool { !a.is_empty() && key(a) == key(b) }
+
+/// Whether `root` is being scanned or is waiting for that.
+pub fn State.pending(s: State, root: str) -> bool {
+    if root.is_empty() { return false }
+    same(s.scan.root, root) || s.queue.any({ q => same(q, root) })
+}
+
+/// Whether there is a finished scan of `root`.
+pub fn State.has(s: State, root: str) -> bool {
+    !s.r.tree.is_empty() && same(s.r.path, root) || s.others.any({ o => !o.tree.is_empty() && same(o.path, root) })
+}
+
+/// Scans what was typed, or shows it if that was done before.
+fn go(mut s: State, typed: str) {
+    let root = root_of(typed)
+    if !(s.modal is .None) || root.is_empty() { return }
+    if same(root, s.r.path) { request(mut s, root) } else { show(mut s, root) }
+}
+
+/// Puts another root on screen, just as it was left. One that was never scanned gets scanned.
+fn show(mut s: State, root: str) {
+    if !same(root, s.r.path) {
+        close_menu(mut s)
+        s.note = ""
+        let next = Root { path: root.clone() }
+        next.set_trash(s.logged_in(root))
+        next.refilter(mut s.out)
+        if s.others.find_index({ o => same(o.path, root) }) is .Some(i) && (try s.others.remove(i)).ok() is .Some(kept) { next = move kept }
+        let last = std.mem.replace(mut s.r, move next)
+        if !last.tree.is_empty() || s.pending(last.path) { s.others.push(move last) }
+        s.path.set(s.r.path)
+    }
+    if s.r.tree.is_empty() { request(mut s, root) }
+}
+
+/// Scans `root`, now or after the scan under way.
+fn request(mut s: State, root: str) {
+    if s.pending(root) { return }
+    if same(root, s.r.path) {
+        s.r.error = ""
+        s.note = ""
+    }
+    s.queue.push(root.clone())
+    scan_next(mut s)
+}
+
+fn scan_next(mut s: State) {
+    if !s.scan.root.is_empty() || s.queue.is_empty() { return }
+    let .Ok(root) = try s.queue.remove(0) else { return }
+    s.scan = Scan { root: root.clone(), started: s.now }
+    s.out.push(.Run(.Scan { root }))
+}
+
+/// Forgets the scans that were on screen longest ago while all of them have more than `most` folders.
+/// The shown one stays, however large it is.
+pub fn State.trim(mut s: State, most: u64) {
+    let all: u64 = 0
+    for t in s.r.tree { all += t.len().to_u64() }
+    for o in s.others { for t in o.tree { all += t.len().to_u64() } }
+    while all > most {
+        let .Some(i) = s.others.find_index({ o => !o.tree.is_empty() && !s.pending(o.path) }) else { return }
+        s.note = "Forgot the scan of ${s.others[i].path} to save memory"
+        all -= s.others[i].tree[0].len().to_u64()
+        let path = s.others[i].path.clone()
+        s.others.retain { o => o.path != path }
+    }
+}
+
+/// Ends a refresh, or else the scan of the shown root, or else whichever runs.
+fn stop(mut s: State) {
+    if s.busy is .Refreshing {
+        halt(mut s)
+    } else if s.queue.any({ q => same(q, s.r.path) }) {
+        let root = s.r.path.clone()
+        s.queue.retain { q => !same(q, root) }
+    } else if !s.scan.root.is_empty() && !s.scan.stopping {
+        s.scan.stopping = true
+        s.out.push(.Stop)
+    }
+}
+
+fn halt(mut s: State) {
+    s.busy = .Stopping
+    s.out.push(.Halt)
+}
+
+/// Files of `dir` are read again for the totals of every root that holds it.
+fn State.forget(mut s: State, gone: Vec<bloodlet_gui.data.Target>) {
+    if gone.is_empty() { return }
+    let keys: Set<str> = Set.new()
+    for t in gone {
+        keys.insert(key(t.path))
+        if !s.scan.root.is_empty() { s.scan.gone.push(t.clone()) }
+        if !t.file.is_empty() { s.out.push(.Side(.Files { dir: t.dir() })) }
+    }
+    s.logged.retain { l => !inside_any(l.path, keys) }
+    s.r.forget(gone, keys, mut s.out)
+    for o in mut s.others { o.forget(gone, keys, mut s.out) }
+    let scan = s.scan.root.clone()
+    let queue = s.queue.clone()
+    s.others.retain { o => !o.tree.is_empty() || same(o.path, scan) || queue.any({ q => same(q, o.path) }) }
+}
+
+/// Applies one event from the worker.
+pub fn State.apply(mut s: State, move ev: bloodlet_gui.data.Event) {
+    match move ev {
+        .Drives { drives } => {
+            s.drives = move drives
+            if s.path.value.is_empty() && !s.drives.is_empty() { s.path.set("${s.drives[0].name}\\") }
+        }
+        .Guarded { guard } => s.guard = .Some(move guard)
+        .Loaded { trash, unfinished, unfinished_by_hand } => {
+            close_menu(mut s)
+            s.logged = move trash
+            // A scan that is already there has them.
+            if s.r.tree.is_empty() {
+                let items = s.logged_in(s.r.path)
+                s.r.set_trash(move items)
+                s.r.refilter(mut s.out)
+            }
+            s.unfinished = unfinished_by_hand
+            if unfinished_by_hand > 0 { s.note = "$unfinished_by_hand interrupted, the next permanent delete finishes it" }
+            if unfinished > 0 { s.note = "$unfinished interrupted, finish with: bloodlet clean" }
+        }
+        .Progress { files, bytes } => {
+            s.scan.files = files
+            s.scan.bytes = bytes
+        }
+        .Finding => s.scan.finding = true
+        .Scanned { tree, trash } => {
+            let run = std.mem.replace(mut s.scan, Scan {})
+            // Stopped just before it ended: nobody waits for it any more, so what was there stays.
+            if run.stopping { unscanned(mut s, run) } else if !run.root.is_empty() {
+                let took = s.now - run.started
+                if same(s.r.path, run.root) {
+                    close_menu(mut s)
+                    s.note = ""
+                    s.r.land(move tree, move trash, s.now, took, mut s.out)
+                } else if s.others.find_index({ o => same(o.path, run.root) }) is .Some(i) {
+                    s.others[i].land(move tree, move trash, s.now, took, mut s.out)
+                }
+                s.forget(run.gone)
+                s.trim(KEPT_MOST)
+            }
+            scan_next(mut s)
+        }
+        .Stopped => {
+            let run = std.mem.replace(mut s.scan, Scan {})
+            unscanned(mut s, run)
+            scan_next(mut s)
+        }
+        .Failed { reason } => {
+            let run = std.mem.replace(mut s.scan, Scan {})
+            unscanned(mut s, run)
+            if same(s.r.path, run.root) { s.r.error = reason.clone() }
+            s.note = move reason
+            scan_next(mut s)
+        }
+        .Refreshed { dir, tree, trash } => {
+            let kept = s.busy is .Refreshing
+            s.busy = .Idle
+            s.note = "Stopped"
+            if !kept { return }
+            close_menu(mut s)
+            s.r.graft(dir, tree, trash, s.now, mut s.out)
+            for o in mut s.others { o.graft(dir, tree, trash, s.now, mut s.out) }
+            let n = tree.node(0)
+            s.note = "Refreshed ${leaf_name(dir)}: ${count_text(n.files.to_u64())} files, ${size_text(n.alloc)}"
+        }
+        .Vanished { path } => {
+            s.busy = .Idle
+            close_menu(mut s)
+            s.forget([bloodlet_gui.data.Target { path: path.clone(), size: 0, files: 0 }])
+            // A file may have taken its place.
+            if (try std.path.parent_in(.Windows, path)).ok() is .Some(dir) { s.out.push(.Side(.Files { dir })) }
+            s.note = "${leaf_name(path)} is gone, or is a link or a file now"
+        }
+        .Unrefreshed { reason } => {
+            s.busy = .Idle
+            s.note = if reason.is_empty() { "Stopped" } else { reason }
+        }
+        .Checking { path } => {
+            s.cleaning = move path
+            s.cleaned += 1
+        }
+        .Cleaning { path } => {
+            s.cleaning = move path
+            s.cleaned += 1
+            s.freed = 0
+        }
+        .Freed { bytes } => s.freed = bytes
+        .Files { dir, files, error } => {
+            let read = error.is_empty()
+            if !read { s.note = move error }
+            s.r.take_files(dir, files, read, mut s.out)
+            for o in mut s.others { o.take_files(dir, files, read, mut s.out) }
+        }
+        .Shown { error } => { if !error.is_empty() { s.note = move error } }
+        .Checked { checks } => {
+            s.busy = .Idle
+            // Closed while it was checking: nothing was agreed to.
+            if !(s.modal is .Checking) { return }
+            s.pending = move checks
+            s.modal = .Confirm
+        }
+        .Cleaned { done, gone, unfinished, recovered } => {
+            s.busy = .Idle
+            s.done = move done
+            s.gone = move gone
+            s.unfinished = unfinished
+            s.recovered = move recovered
+            s.note = ""
+            // A recycled item leaves the lists at once, though the bin still holds its space.
+            let gone: Vec<bloodlet_gui.data.Target> = []
+            for i in 0..s.done.len() { if s.gone[i] || s.done[i].status is .Cleaned | .Recycled | .Missing { gone.push(s.sent[i].target.clone()) } }
+            s.forget(gone)
+            // What is still there was refused or not reached. Everything else keeps its choice.
+            let sent: Set<str> = Set.new()
+            for c in s.sent { sent.insert(c.target.path.clone()) }
+            for e in mut s.r.trash { if sent.contains(e.item.path) { e.checked = false } }
+            s.modal = .Results
+            s.refocus = .Some(safe_id())
+            // One thing deleted by hand needs no report when it worked.
+            if s.sent.len() == 1 && s.sent[0].hand && s.done.len() == 1 && s.done[0].detail.is_empty() && s.recovered.is_empty() {
+                let what = leaf_name(s.done[0].path)
+                if s.done[0].status is .Cleaned {
+                    s.note = "Deleted $what, ${size_text(s.sent[0].target.size)}"
+                } else if s.done[0].status is .Recycled {
+                    s.note = "Moved $what to the Recycle Bin"
+                } else { return }
+                s.modal = .None
+                s.refocus = .Some(s.list_id())
+            }
+        }
+    }
+}
+
+fn close_menu(mut s: State) {
+    if s.menu is .Some(_) { s.refocus = .Some(s.list_id()) }
+    s.menu = .None
+    // Ids in the rings change with the tree.
+    s.over = .Nothing
+}
+
+/// After a scan that brought nothing: a root that has no older one is not worth keeping.
+fn unscanned(mut s: State, run: Scan) {
+    if same(s.r.path, run.root) { s.note = "Stopped after ${count_text(run.files)} files" }
+    s.others.retain { o => !o.tree.is_empty() || !same(o.path, run.root) }
+}
+
+fn leaf_name(path: str) -> str { std.path.file_name_in(.Windows, path) ?? path.clone() }
+
+/// How old the shown scan is; empty when there is none.
+pub fn age(s: State) -> str {
+    if s.r.tree.is_empty() { return "" }
+    let min = (s.now - s.r.at) / 60_000_000_000
+    if min == 0 { "Scanned just now" } else if min < 60 { "Scanned $min min ago" } else if min < 48 * 60 { "Scanned ${min / 60} h ago" } else { "Scanned ${min / 1440} days ago" }
+}
+
+/// What the shown scan found.
+pub fn Root.about(r: Root) -> str {
+    if r.tree.is_empty() { return "" }
+    let n = r.tree[0].node(0)
+    let out = "${count_text(n.files.to_u64())} files, ${size_text(n.alloc)}, ${secs_text(r.took)}"
+    if n.errors > 0 { out.push(", ${count_text(n.errors.to_u64())} unreadable") }
+    out
+}
+
+fn on_list(mut s: State, ev: ListEv, at: ui.Rect) {
+    let h = at.h
+    let row_h = s.row_h()
+    let n = s.count()
+    let tab = s.tab
+    let p = s.pos()
+    p.scroll = if ev is .Wheel { .. } { clamp_scroll(p.scroll, n, h, row_h) } else { s.scroll(h) }
+    // Set the position before toggling: opening a row must not move it.
+    let toggle = false
+    let act: Option<Act> = .None
+    s.menu = .None
+    if tab is .Trash && !(ev is .Wheel { .. }) { s.over = .Row }
+    match ev {
+        // One step of the wheel moves about one row, also where rows are higher.
+        .Wheel { dy } => p.scroll = clamp_scroll(p.scroll + (dy * row_h / ROW_H).to_f64(), n, h, row_h)
+        .Down { x, y, twice } => {
+            let row = ((p.scroll + y.to_f64()) / row_h.to_f64()).to_u64()
+            if row >= n { return }
+            move_to(mut p, row, n, h, row_h)
+            match tab {
+                .Folders => {
+                    let r = s.r.rows[row]
+                    let left = LEAD + INDENT * r.depth.to_f32()
+                    if r.leaf is .Folder { toggle = twice || (x >= left && x < left + ARROW_W) } else if twice { act = .Some(.Open) }
+                }
+                .Trash => toggle = true
+                .Largest => if twice { act = .Some(.Open) }
+            }
+        }
+        .Menu { x, y } => {
+            let row = ((p.scroll + y.to_f64()) / row_h.to_f64()).to_u64()
+            if row >= n { return }
+            move_to(mut p, row, n, h, row_h)
+            s.set_pos(p)
+            if s.target().is_some() { s.menu = .Some(Menu { x: at.x + x, y: at.y + y }) }
+        }
+        .Hover { y } => {
+            let row = ((p.scroll + y.to_f64()) / row_h.to_f64()).to_u64()
+            if row < n { p.sel = row } else { s.over = .Nothing }
+        }
+        .Key { key, shift, cmd } => {
+            if cmd {
+                if key == (.Char { ch: 'c' }) { act_on(mut s, .Copy) }
+                if key == (.Char { ch: 'r' }) { act_on(mut s, .Refresh) }
+                return
+            }
+            let page = (h / row_h).to_u64()
+            match key {
+                .Up => move_to(mut p, if p.sel == 0 { 0 } else { p.sel - 1 }, n, h, row_h)
+                .Down => move_to(mut p, p.sel + 1, n, h, row_h)
+                .PageUp => move_to(mut p, if p.sel < page { 0 } else { p.sel - page }, n, h, row_h)
+                .PageDown => move_to(mut p, p.sel + page, n, h, row_h)
+                .Home => move_to(mut p, 0, n, h, row_h)
+                .End => move_to(mut p, n, n, h, row_h)
+                .Delete => act = .Some(if shift { .Delete } else { .Recycle })
+                .F { n: 10 } => {
+                    move_to(mut p, p.sel, n, h, row_h)
+                    s.set_pos(p)
+                    let below = ((p.sel + 1).to_f64() * row_h.to_f64() - p.scroll).to_f32()
+                    if s.target().is_some() { s.menu = .Some(Menu { x: at.x + 48.0, y: at.y + below }) }
+                }
+                .Enter | .Space => {
+                    let file = tab is .Largest || (tab is .Folders && p.sel < n && !(s.r.rows[p.sel].leaf is .Folder))
+                    if !file { toggle = true } else if key is .Enter { act = .Some(.Open) }
+                }
+                .Right if tab is .Folders && p.sel < n => {
+                    if s.r.rows[p.sel].open { move_to(mut p, p.sel + 1, n, h, row_h) } else { toggle = true }
+                }
+                .Left if tab is .Folders && p.sel < n => {
+                    let r = s.r.rows[p.sel]
+                    if r.open { toggle = true } else if r.depth > 0 {
+                        let i = p.sel
+                        while s.r.rows[i].depth >= r.depth { i -= 1 }
+                        move_to(mut p, i, n, h, row_h)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    s.set_pos(p)
+    if toggle && p.sel < n {
+        if tab is .Trash {
+            let i = s.r.trash_rows[p.sel]
+            s.r.trash[i].checked = !s.r.trash[i].checked
+        } else { s.r.toggle(p.sel, mut s.out) }
+    }
+    if act is .Some(a) && s.target().is_some() {
+        // What must not run is shown instead.
+        let shown = a is .Open && !s.why_not(.Open).is_empty()
+        act_on(mut s, if shown { .Reveal } else { a })
+        if shown { s.note = bloodlet_gui.data.NEVER_RUN }
+    }
+}
+
+/// The folder that a click in the middle of the rings goes back to, past those that are nearly all this one.
+pub fn Root.back(r: Root) -> u32 {
+    let from = r.middle
+    let to = r.tree[0].node(from).parent
+    while to != 0 && r.nearly_all(to) == .Some(from) {
+        from = to
+        to = r.tree[0].node(to).parent
+    }
+    to
+}
+
+/// Shows the rings of the folder around the one in the middle.
+fn Root.up(mut r: Root) {
+    if r.zoom.is_empty() { return }
+    let to = r.back()
+    r.zoom = if to == 0 { "" } else { r.tree[0].path(to) }
+    r.ring()
+}
+
+/// A click on an arc: goes into a folder, or shows where trash is in the list.
+fn at_ring(mut s: State, what: bloodlet_gui.rings.What) {
+    let id = what.node()
+    if !(what is .Trash(_)) {
+        if id == s.r.middle || !s.r.has_content(id) { return }
+        s.over = .Nothing
+        s.r.zoom = s.r.tree[0].path(id)
+        s.r.ring()
+        return
+    }
+    if s.r.trash_rows.find_index({ i => s.r.trash[i].item.node == .Some(id) }) is .Some(row) {
+        s.r.trashes.sel = row
+        s.r.trashes.scroll = row.to_f64() * TRASH_ROW_H.to_f64()
+        s.over = .Row
+    }
+}
+
+/// Lists from their top what the changed filter leaves.
+fn filtered(mut s: State) {
+    s.r.folders.top()
+    s.r.trashes.top()
+    s.r.bigs.top()
+    s.r.refilter(mut s.out)
+    s.r.folders.top()
+}
+
+/// Puts the focus where the last change left the keyboard.
+fn follow(s: State, mut cmds: ui.Cmds<Msg>) {
+    cmds.focus(if !(s.modal is .None) { safe_id() } else if s.menu is .Some(_) { menu_id() } else { s.list_id() })
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Tick => {
+            if s.refocus is .Some(id) {
+                cmds.focus(id)
+                s.refocus = .None
+            }
+        }
+        .Drive(ix) => {
+            if s.modal is .None && ix < s.drives.len() {
+                let root = "${s.drives[ix].name}\\"
+                show(mut s, root)
+                cmds.focus(s.list_id())
+            }
+        }
+        .Path(change) => { let _ = s.path.apply_change(change) }
+        .Scan => {
+            let typed = s.path.value.clone()
+            go(mut s, typed)
+        }
+        .Rescan => {
+            let root = if s.r.path.is_empty() { s.path.value.clone() } else { s.r.path.clone() }
+            go(mut s, root)
+        }
+        .Stop => stop(mut s)
+        .Filter(change) => {
+            let _ = s.r.filter.apply_change(change)
+            s.menu = .None
+            filtered(mut s)
+        }
+        .Tab(tab) => {
+            // A menu belongs to the list it was opened on.
+            s.menu = .None
+            s.over = .Nothing
+            // The pages look for different things.
+            if (tab is .Trash) != (s.tab is .Trash) && !s.r.filter.value.is_empty() {
+                s.r.filter.set("")
+                filtered(mut s)
+            }
+            s.tab = tab
+            if !(tab is .Trash) { s.tree = tab }
+            cmds.focus(s.list_id())
+        }
+        .Tree => {
+            let tab = s.tree
+            on(mut s, .Tab(tab), mut cmds)
+        }
+        .Over(over) => if s.menu.is_none() && s.modal is .None { s.over = over }
+        .Ring(spot) => {
+            s.menu = .None
+            match spot {
+                .On(what) => at_ring(mut s, what)
+                .Middle => s.r.up()
+                .Outside => {}
+            }
+            cmds.focus(s.list_id())
+        }
+        .RingMenu { what, x, y } => {
+            s.over = .Arc(what)
+            if s.target().is_some() { s.menu = .Some(Menu { x, y }) }
+            follow(s, mut cmds)
+        }
+        .Up => {
+            s.over = .Nothing
+            s.r.up()
+        }
+        .NextOrder => sort(mut s, match s.r.trashes.by {
+            .Size => .Date
+            .Date => .Name
+            _ => .Size
+        })
+        .Sort(col) => sort(mut s, col)
+        .CheckAll => {
+            // Only what the filter shows.
+            let on = false
+            for i in s.r.trash_rows { if !s.r.trash[i].checked { on = true } }
+            for i in s.r.trash_rows { s.r.trash[i].checked = on }
+        }
+        .List { ev, at } => {
+            if ev is .Hover { .. } && (s.menu.is_some() || !(s.modal is .None)) { return }
+            on_list(mut s, ev, at)
+            if !(ev is .Wheel { .. } | .Hover { .. }) { follow(s, mut cmds) }
+        }
+        .Thumb { to, h } => {
+            let n = s.count()
+            let scroll = clamp_scroll(to.to_f64() * (n.to_f64() * s.row_h().to_f64() - h.to_f64()), n, h, s.row_h())
+            let p = s.pos()
+            p.scroll = scroll
+            s.set_pos(p)
+        }
+        .MenuKey(key) => {
+            let .Some(m) = s.menu else { return }
+            let items = s.choices()
+            let n = items.len()
+            match key {
+                .Down => m.at = (m.at + 1) % n
+                .Up => m.at = (m.at + n - 1) % n
+                .Home => m.at = 0
+                .End => m.at = n - 1
+                .Enter | .Space => {
+                    // An unavailable item stays there with its reason, as in any menu.
+                    if !items[m.at].why.is_empty() { return }
+                    s.menu = .None
+                    act_on(mut s, items[m.at].act)
+                    follow(s, mut cmds)
+                    return
+                }
+                _ => {}
+            }
+            s.menu = .Some(m)
+        }
+        .MenuClose => {
+            s.menu = .None
+            cmds.focus(s.list_id())
+        }
+        .Act(act) => {
+            s.menu = .None
+            act_on(mut s, act)
+            follow(s, mut cmds)
+        }
+        .Ask => {
+            if !(s.busy is .Idle) || s.checked().0 == 0 { return }
+            // What is inside another one goes first. Else that one would take it along to the Recycle Bin.
+            let order: Vec<(u64, u64)> = []
+            for i in 0..s.r.trash.len() {
+                if !s.r.trash[i].checked { continue }
+                let level: u64 = 0
+                let out = s.r.around[i]
+                while out is .Some(o) {
+                    if s.r.trash[o].checked { level += 1 }
+                    out = s.r.around[o]
+                }
+                order.push((level, i))
+            }
+            order.sort_by { a, b => b.0.cmp(a.0) }
+            ask(mut s, order.map({ o => s.r.trash_target(o.1) }), .None)
+            cmds.focus(safe_id())
+        }
+        .Confirm => {
+            if !(s.modal is .Confirm) || s.cleanable().0 == 0 { return }
+            s.sent = []
+            for c in s.pending { if !(c.item.action is .Refused) { s.sent.push(c.clone()) } }
+            s.modal = .Cleaning
+            s.busy = .Cleaning
+            s.cleaning = ""
+            s.cleaned = 0
+            s.freed = 0
+            s.started = s.now
+            s.out.push(.Work(.Clean { checks: s.sent.clone() }))
+            cmds.focus(safe_id())
+        }
+        // Escape and the dialog's safe button: cancel, stop or close, whichever applies.
+        .Dismiss => match s.modal {
+            .Checking | .Confirm | .Results => {
+                // The check goes on until the item it is on, and its answer is dropped.
+                if s.modal is .Checking { s.out.push(.Halt) }
+                s.modal = .None
+                cmds.focus(s.list_id())
+            }
+            // A single item cannot be stopped half way.
+            .Cleaning => if s.busy is .Cleaning && s.sent.len() > 1 { halt(mut s) }
+            .None => stop(mut s)
+        }
+    }
+}
+
+pub fn size_text(bytes: u64) -> str { sized(bytes, 100.0) }
+
+/// A size as short as it reads well: "83 GB", "4.2 GB", "9 GB".
+pub fn short_text(bytes: u64) -> str {
+    let text = sized(bytes, 9.95)
+    if text.contains(".0 ") { text.replace(".0 ", " ") } else { text }
+}
+
+/// From `whole` of a unit on without a decimal.
+fn sized(bytes: u64, whole: f64) -> str {
+    let units: [str; 5] = ["B", "KB", "MB", "GB", "TB"]
+    let x = bytes.to_f64()
+    let u: u64 = 0
+    while x >= 1024.0 && u < 4 {
+        x = x / 1024.0
+        u += 1
+    }
+    let out: str = ""
+    std.text.push_f64(mut out, x, if u == 0 || x >= whole { 0 } else { 1 })
+    out.push(" ")
+    out.push(units[u])
+    out
+}
+
+pub fn count_text(n: u64) -> str {
+    let digits = "$n"
+    let out: str = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn secs_text(ns: u64) -> str {
+    let out: str = ""
+    std.text.push_f64(mut out, ns.to_f64() / 1_000_000_000.0, 1)
+    out.push(" s")
+    out
+}
+
+pub fn age_text(secs: i64) -> str {
+    let days = if secs < 0 { 0 } else { secs / 86_400 }
+    if days == 0 { "used today" } else if days == 1 { "1 day old" } else if days < 60 { "$days days old" } else if days < 730 { "${days / 30} months old" } else { "${days / 365} years old" }
+}
+
+/// The second line of a trash row: what it is, of which project if its path does not say so, who logged it, and how old.
+pub fn about(t: bloodlet_gui.data.Trash, today: i64) -> str {
+    let out: Vec<str> = []
+    if !t.kind.is_empty() { out.push(t.kind.clone()) }
+    let around = std.path.file_name_in(.Windows, std.path.parent_in(.Windows, t.path) ?? "") ?? ""
+    if !t.project.is_empty() && std.text.lower(t.project) != std.text.lower(around) { out.push(t.project.clone()) }
+    if !t.logged_by.is_empty() { out.push("${if out.is_empty() { "Logged" } else { "logged" }} ${if t.logged_by == "log" { "by hand" } else { "by ${t.logged_by}" }}") }
+    out.push(age_text(today - t.modified))
+    std.text.join(out, ", ")
+}

@@ -1,0 +1,76 @@
+/// Windows calls std does not have: known folders, free space, the Recycle Bin and fast deletion.
+namespace bloodlet_clean
+
+pub shareable extern service Shell {
+    fn known_folder(index: u32, @ptr mut buf: [u16], cap: u32) -> i32 = "bloodlet_known_folder"
+    fn bin_room(@ptr path: [u16]) -> i32 = "bloodlet_bin_room"
+    fn recycle(@ptr path: [u16], dev: u64, low: u64, high: u64, mut hr: u32) -> i32 = "bloodlet_recycle"
+    fn free_space(@ptr dir: [u16], mut avail: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW"
+    fn tree(@ptr path: [u16], dev: u64, low: u64, high: u64, what: u32, @ptr mut first: [u16], cap: u32, mut failed: u64, mut code: u32) -> i32 = "bloodlet_tree"
+    fn rename(@ptr path: [u16], dev: u64, low: u64, high: u64, @ptr name: [u16], mut code: u32) -> i32 = "bloodlet_rename"
+}
+
+// What `tree` is to do, as in tree_win.c.
+priv const ERASE: u32 = 1
+priv const FIND_REPOSITORY: u32 = 2
+priv const FIND_RUNNING: u32 = 4
+
+priv enum Walked {
+    Done
+    Repository
+    /// Where the running program is.
+    Running(str)
+    /// `path` is not the one with this id.
+    Another
+}
+
+/// Gives the folder `path` another name in the same place, only if it is the one with this `id`.
+priv fn rename(path: str, id: std.sys.FileId, name: str) needs { Shell } fails { Stop } {
+    let code: u32 = 0
+    let said = Shell.rename(std.sys.utf8_to_utf16_nul("\\\\?\\$path"), id.dev, id.low, id.high, std.sys.utf8_to_utf16_nul(name), mut code)
+    if said == 3 { fail Stop { why: "refused: it is another folder than the one previewed" } }
+    // Windows says access denied (5) when anything inside is open.
+    if code == 5 || code == 32 { fail Stop { why: "in use: a program has something open in it" } }
+    if said != 0 { fail Stop { why: "could not be renamed (Windows error $code)" } }
+}
+
+/// Deletes the folder or file `path` for good (`ERASE`), or looks for what the other two name in
+/// the folder. Links are never followed.
+priv fn tree(path: str, id: std.sys.FileId, what: u32) -> Walked needs { Shell } fails { Stop } {
+    let first: Vec<u16> = Vec.filled<u16>(1024, 0)
+    let failed: u64 = 0
+    let code: u32 = 0
+    let said = Shell.tree(std.sys.utf8_to_utf16_nul("\\\\?\\$path"), id.dev, id.low, id.high, what, mut first, 1024, mut failed, mut code)
+    let at = std.sys.utf16_slice_to_utf8(first) ?? "?"
+    if said == 1 {
+        let why = match code {
+            5 => "access denied, or a program that is running"
+            32 | 33 => "a program has it open"
+            _ => "Windows error $code"
+        }
+        fail Stop { why: if at.is_empty() { why.clone() } else { "$failed of the things in it, first $at: $why" } }
+    }
+    match said {
+        2 => .Repository
+        3 => .Another
+        4 => .Running(at)
+        _ => .Done
+    }
+}
+
+/// Free bytes on the volume holding `dir`, or 0 when Windows will not say.
+pub fn volume_free(dir: str) -> u64 needs { Shell } {
+    let wide = std.sys.to_win32_wide_path(dir)
+    let avail: u64 = 0
+    let total: u64 = 0
+    let free: u64 = 0
+    if Shell.free_space(wide, mut avail, mut total, mut free) == 0 { 0 } else { free }
+}
+
+/// Known folder `index`: `.None` past the last one, "" when this PC does not have it.
+priv fn known_folder(index: u32) -> Option<str> needs { Shell } {
+    let buf: Vec<u16> = Vec.filled<u16>(1024, 0)
+    let n = Shell.known_folder(index, mut buf, 1024)
+    if n < 0 { return .None }
+    .Some(std.sys.utf16_slice_to_utf8(buf) ?? "")
+}

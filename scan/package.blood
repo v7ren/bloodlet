@@ -1,0 +1,7 @@
+Package {
+    name: "bloodlet_scan"
+    ffi: Ffi { symbols: [
+        "CreateFileW", "GetFileInformationByHandleEx", "CloseHandle", "GetLastError",
+        "GetFullPathNameW", "Sleep",
+    ] }
+}

@@ -1,0 +1,250 @@
+/// What a path really is, whether it is rebuildable trash, and what must never be deleted.
+namespace bloodlet_clean
+
+/// What the log functions touch, and what deleting touches. A program provides both with
+/// `{ std.sys.Host, std.os.Libc, bloodlet_clean.Shell }`.
+pub bundle LogHost = { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random }
+pub bundle Host = { LogHost, std.os.Libc, Shell }
+
+/// A request that was turned down, in words for the user.
+@derive(Show)
+pub struct Refused { pub why: str }
+
+/// Trash that a build tool makes again.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    RustTarget
+    NodeModules
+    PyCache
+    Next
+    Turbo
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .RustTarget => "rust_target"
+        .NodeModules => "node_modules"
+        .PyCache => "pycache"
+        .Next => "next"
+        .Turbo => "turbo"
+    }
+}
+
+// std.path's short names split on "/" only, on every system.
+priv fn join(dir: str, name: str) -> str { std.path.join_in(.Windows, dir, name) }
+priv fn dir_of(path: str) -> str fails { NotFound } { std.path.parent_in(.Windows, path)? }
+priv fn leaf_of(path: str) -> str fails { NotFound } { std.path.file_name_in(.Windows, path)? }
+
+/// How many of the known folders in shell_win.c are protected with everything inside them.
+priv const INSIDE: u32 = 4
+/// Which one holds everybody's profiles.
+priv const USERS: u32 = 5
+
+/// Protected folders as lower-case real paths: `inside` also covers their contents.
+pub struct Guard {
+    inside: Vec<str>
+    top: Vec<str>
+    /// The folder with everybody's profiles, "" when unknown.
+    users: str = ""
+    /// The user's profile, "" when unknown.
+    profile: str = ""
+}
+
+/// The kind of the entry at `path` itself (links are not followed), `.None` when nothing is there.
+priv fn entry_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => .Some(st.kind)
+        .Err(e) => {
+            if e.kind is .NotFound | .NotDir { return .None }
+            fail e
+        }
+    }
+}
+
+priv fn has_file(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    (try entry_kind(join(dir, name))).ok() is .Some(.Some(.File))
+}
+
+priv fn only_pyc(dir: str) -> bool needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
+    if entries.is_empty() { return false }
+    for e in entries {
+        if !(e.kind is .File) || !std.text.lower(e.name).ends_with(".pyc") { return false }
+    }
+    true
+}
+
+/// The kind a folder of this name could be.
+priv fn kind_named(leaf: str) -> Option<Kind> {
+    match std.text.lower(leaf) {
+        "target" => .Some(.RustTarget)
+        "node_modules" => .Some(.NodeModules)
+        "__pycache__" => .Some(.PyCache)
+        ".next" => .Some(.Next)
+        ".turbo" => .Some(.Turbo)
+        _ => .None
+    }
+}
+
+/// The kind of rebuildable trash the folder `path` is, judged by what is in and beside it.
+/// shortcut: a CARGO_TARGET_DIR elsewhere has no Cargo.toml beside it and is not recognised; needs
+/// another proof than its name if those should be.
+pub fn detect(path: str) -> Option<Kind> needs { std.sys.Fs } {
+    let .Some(kind) = kind_named(leaf_of(path) ?? "") else { return .None }
+    let .Ok(parent) = (try dir_of(path)) else { return .None }
+    if !((try entry_kind(path)).ok() is .Some(.Some(.Dir))) { return .None }
+    let proven = match kind {
+        .RustTarget => has_file(parent, "Cargo.toml") && (has_file(path, ".rustc_info.json") || cargo_tag(path))
+        .PyCache => only_pyc(path)
+        .NodeModules | .Next | .Turbo => has_file(parent, "package.json") && !bundled(parent)
+    }
+    if proven { .Some(kind) } else { .None }
+}
+
+/// Desktop apps keep their files under "resources" on any drive, and a package inside node_modules
+/// goes with that whole folder. Neither is a project that would build its own again.
+priv fn bundled(dir: str) -> bool {
+    let p = "${key(dir)}\\"
+    p.contains("\\resources\\") || p.contains("\\node_modules\\")
+}
+
+/// Other tools write CACHEDIR.TAG too, so it has to name cargo.
+priv fn cargo_tag(dir: str) -> bool needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(join(dir, "CACHEDIR.TAG"), 4096)).ok()
+    let .Some(tag) = bytes else { return false }
+    let text = std.text.from_utf8_lossy(tag)
+    text.starts_with("Signature: 8a477f597d28d172789f06886806bc55") && text.contains("cargo")
+}
+
+/// The form paths are compared in.
+priv fn key(path: str) -> str {
+    std.text.lower(std.path.normalize_in(.Windows, path).replace("/", "\\"))
+}
+
+/// Whether `path` is `base` or inside it. Both are keys.
+priv fn within(path: str, base: str) -> bool {
+    path == base || path.starts_with(if base.ends_with("\\") { base.clone() } else { "$base\\" })
+}
+
+priv fn real_key(path: str) -> str needs { std.os.Libc } {
+    key((try std.os.physical_path(path)).ok() ?? path.clone())
+}
+
+/// This PC's protected folders and bloodlet's own home.
+pub fn Guard.load() -> Guard needs { Host } fails { Refused, std.sys.IoError } {
+    let g = Guard { inside: [real_key(home()?)], top: [] }
+    let i: u32 = 0
+    while known_folder(i) is .Some(path) {
+        if path.is_empty() {
+            // Only the folders every Windows has; (x86), OneDrive and the like may be absent.
+            if i < 2 { fail Refused { why: "cannot ask Windows which folders to protect" } }
+        } else if i < INSIDE {
+            g.inside.push(real_key(path))
+        } else {
+            g.top.push(real_key(path))
+            if i == USERS { g.users = real_key(path) }
+        }
+        i += 1
+    }
+    let .Some(profile) = std.sys.Env.var_non_empty("USERPROFILE") else {
+        fail Refused { why: "USERPROFILE is not set" }
+    }
+    g.profile = real_key(profile)
+    for name in ["AppData", ".cargo", ".rustup"] { g.top.push(real_key(join(profile, name))) }
+    for name in ["CARGO_HOME", "RUSTUP_HOME"] {
+        if std.sys.Env.var_non_empty(name) is .Some(path) { g.top.push(real_key(path)) }
+    }
+    g
+}
+
+/// Why the real path `real` must not be touched, `.None` when it may be. What is before a ": " is enough
+/// where there is little room.
+pub fn Guard.objection(g: Guard, real: str) -> Option<str> {
+    let p = key(real)
+    let wp = std.path.parse_win_prefix(p)
+    if !(wp.kind is .DriveAbs) { return .Some("not a full path on a local drive") }
+    if wp.root_end >= p.len() { return .Some("a whole drive") }
+    for part in p.split("\\") {
+        if part == ".git" { return .Some("part of a git repository's data") }
+        if part == "$$recycle.bin" || part == "system volume information" { return .Some("belongs to Windows") }
+    }
+    if p.ends_with("\\.cargo") || p.ends_with("\\.rustup") { return .Some("a Rust toolchain folder") }
+    for base in g.inside {
+        if within(p, base) { return .Some("inside a protected folder: $base") }
+        if within(base, p) { return .Some("contains a protected folder: $base") }
+    }
+    for base in g.top {
+        if within(base, p) { return .Some("is or contains a protected folder: $base") }
+    }
+    if !g.users.is_empty() && (dir_of(p) ?? "") == g.users { return .Some("somebody's profile folder") }
+    if shipped(g.profile, p) { return .Some("part of an installed program: it would not build this again") }
+    .None
+}
+
+/// Editor extensions and desktop apps ship their node_modules beside a package.json, just like a
+/// project. They live in AppData and in the profile's dot folders (.vscode, .cursor, ...).
+/// shortcut: projects kept in those places are refused too; tell them apart if anyone needs that.
+priv fn shipped(profile: str, p: str) -> bool {
+    if profile.is_empty() || !within(p, profile) || within(p, "$profile\\appdata\\local\\temp") { return false }
+    if !(p.starts_with("$profile\\.") || within(p, "$profile\\appdata")) { return false }
+    for name in ["node_modules", ".next", ".turbo"] { if "$p\\".contains("\\$name\\") { return true } }
+    false
+}
+
+/// A folder (or a file, by hand) that exists, is not a link, is not behind one, and that the guard has no objection to.
+priv struct Folder {
+    real: str
+    id: std.sys.FileId
+    is_file: bool = false
+    /// Has a .git of its own. Only by hand; otherwise that is refused.
+    repo: bool = false
+}
+
+/// Why `path` is not such a folder. `missing` when there is nothing there.
+@derive(Show)
+priv struct NoFolder {
+    why: str
+    missing: bool = false
+}
+
+priv fn folder_at(g: Guard, path: str, by_hand: bool) -> Folder needs { std.sys.Fs, std.os.Libc } fails { NoFolder } {
+    if path.contains("\0") { fail NoFolder { why: "not a valid path" } }
+    if !(std.path.parse_win_prefix(path).kind is .DriveAbs) {
+        fail NoFolder { why: "not a full path on a local drive" }
+    }
+    // Folds ".." the way Windows does before it opens anything.
+    let full = std.path.normalize_in(.Windows, path).replace("/", "\\")
+    let parts = full.split("\\")
+    let at = parts[0].clone()
+    let id: Option<std.sys.FileId> = .None
+    let is_file = false
+    for i in 1..parts.len() {
+        if parts[i].is_empty() { fail NoFolder { why: "a whole drive" } }
+        at.push("\\")
+        at.push(parts[i])
+        // Also refuses what Windows would rewrite: trailing dots and spaces, and streams.
+        let st = std.sys.Fs.lstat(at) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { fail NoFolder { why: "does not exist", missing: true } }
+                fail NoFolder { why: "cannot be checked ($kind)" }
+            }
+        }
+        match st.kind {
+            .Dir => {}
+            .File if by_hand && i == parts.len() - 1 => is_file = true
+            .Symlink => fail NoFolder { why: "a link, or reached through one ($at)" }
+            _ => fail NoFolder { why: "not a folder" }
+        }
+        id = st.file_id()
+    }
+    let real = std.os.physical_path(full) catch {
+        std.os.Errno { .. } => fail NoFolder { why: "cannot find its real path" }
+    }
+    if g.objection(real) is .Some(why) { fail NoFolder { why } }
+    let git = entry_kind(join(real, ".git")) catch {
+        std.sys.IoError { kind, .. } => fail NoFolder { why: "cannot be checked ($kind)" }
+    }
+    if git is .Some(_) && !by_hand { fail NoFolder { why: "a git repository" } }
+    let .Some(found) = id else { fail NoFolder { why: "cannot be identified" } }
+    Folder { real, id: found, is_file, repo: git.is_some() }
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "bloodlet"
+    entry: "bloodlet.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bloodlet_scan", source: .Path { path: "../scan" }, allow_ffi: true }
+        Dep { name: "bloodlet_clean", source: .Path { path: "../clean" }, caps: [.Fs, .Env, .Clock, .Random], allow_ffi: true }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

@@ -1,0 +1,296 @@
+/// What the command line and the MCP tools do. Every folder that could be deleted goes through
+/// `bloodlet_clean.judge` first, so no caller sees a softer rule than `clean` applies.
+namespace bloodlet
+
+pub bundle World = { bloodlet_clean.Host, bloodlet_scan.Kernel32, std.tasks.Tasks }
+
+/// A listing never returns more rows than this to an agent.
+pub const MAX_ROWS: u64 = 200
+
+/// Sizes everywhere are bytes taken on disk.
+@derive(std.Json)
+pub struct ScanEntry {
+    pub path: str
+    pub folder: bool
+    pub size: u64
+    /// The length of the files, not what they take on disk.
+    pub logical_bytes: u64
+    pub files: u64
+    pub changed_hours_ago: u64
+}
+
+@derive(std.Json)
+pub struct ScanReport {
+    pub path: str
+    pub size: u64
+    pub logical_bytes: u64
+    pub files: u64
+    pub folders: u64
+    /// Folders Windows did not let us read; their contents are missing from the sizes.
+    pub unreadable: u64
+    pub entries: Vec<ScanEntry>
+    pub omitted: u64
+}
+
+@derive(std.Json)
+pub struct TrashFolder {
+    pub path: str
+    pub kind: str
+    pub size: u64
+    pub changed_hours_ago: u64
+}
+
+@derive(std.Json)
+pub struct TrashReport {
+    pub root: str
+    pub count: u64
+    /// Of everything found, also of the rows left out.
+    pub size: u64
+    pub items: Vec<TrashFolder>
+    pub omitted: u64
+    /// Folders with a trash name that clean would refuse or not recognise.
+    pub not_trash: u64
+    pub unreadable: u64
+}
+
+@derive(std.Json)
+pub struct LoggedFolder {
+    pub id: str
+    pub path: str
+    pub project: str
+    pub kind: str
+    pub note: str
+    pub agent: str
+    pub status: bloodlet_clean.Status
+    pub detail: str
+    /// What clean would do now; refused, with the reason, when the folder is gone.
+    pub action: bloodlet_clean.Action
+    pub reason: str
+    pub size: u64
+    pub updated_hours_ago: u64
+    pub freed_approx: u64
+}
+
+@derive(std.Json)
+pub struct LogReport {
+    pub items: Vec<LoggedFolder>
+    pub omitted: u64
+    /// Permanent deletions that were interrupted; the next clean finishes them.
+    pub unfinished: Vec<str>
+}
+
+@derive(std.Json)
+pub struct PlanRow {
+    pub path: str
+    pub action: bloodlet_clean.Action
+    pub kind: str = ""
+    pub reason: str = ""
+    pub size: u64 = 0
+}
+
+@derive(std.Json)
+pub struct PlanReport {
+    /// Empty when there is nothing to clean.
+    pub plan_id: str
+    pub delete_size: u64
+    pub recycle_size: u64
+    pub items: Vec<PlanRow>
+    pub unfinished: Vec<str>
+}
+
+@derive(std.Json)
+pub struct CleanReport {
+    pub cleaned: u64
+    pub recycled: u64
+    pub failed: u64
+    pub freed_approx: u64
+    pub results: Vec<bloodlet_clean.Outcome>
+    /// Interrupted deletions from earlier, finished now.
+    pub recovered: Vec<bloodlet_clean.Outcome>
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+priv fn hours_since(now: u64, then: i64) -> u64 {
+    if then <= 0 || then.to_u64() > now { 0 } else { (now - then.to_u64()) / 3600 }
+}
+
+priv fn refused(move why: str) -> bloodlet_clean.Refused { bloodlet_clean.Refused { why } }
+
+priv fn tree(root: str) -> bloodlet_scan.Tree needs { World } fails { bloodlet_clean.Refused } {
+    if (try std.sys.Fs.lstat(root)).ok() is .Some(st) && st.kind is .Symlink {
+        fail refused("$root is a link: give the folder it points to")
+    }
+    bloodlet_scan.scan(root, bloodlet_scan.Progress.new()) catch {
+        bloodlet_scan.ScanError.BadRoot { path, code } => fail refused("cannot read the folder $path (Windows error $code)")
+        bloodlet_scan.ScanError.Cancelled => fail refused("cancelled")
+    }
+}
+
+/// Bytes on disk with every hardlinked file counted once, 0 when it cannot be read.
+priv fn unique(path: str) -> u64 needs { World } {
+    match try bloodlet_scan.unique_size(path, bloodlet_scan.Progress.new()) {
+        .Ok(u) => u.alloc
+        .Err(_) => 0
+    }
+}
+
+/// The folders and files directly in `path`, largest first, `limit` at most.
+pub fn scan_folder(path: str, limit: u64) -> ScanReport needs { World } fails { bloodlet_clean.Refused } {
+    let t = tree(path)?
+    let now = now()
+    let root = t.node(0)
+    let all: Vec<ScanEntry> = []
+    for id in t.children(0) {
+        if all.len() == limit { break }
+        let n = t.node(id)
+        all.push(ScanEntry { path: t.path(id), folder: true, size: n.alloc, logical_bytes: n.size, files: n.files.to_u64(), changed_hours_ago: hours_since(now, n.modified) })
+    }
+    let files = (try bloodlet_scan.list_files(path)).ok() ?? []
+    let total = t.children(0).len() + files.len()
+    for i in 0..std.num.min(limit, files.len()) {
+        let f = files[i]
+        all.push(ScanEntry { path: std.path.join_in(.Windows, t.path(0), f.name), folder: false, size: f.alloc, logical_bytes: f.size, files: 1, changed_hours_ago: hours_since(now, f.modified) })
+    }
+    all.sort_by { a, b => b.size.cmp(a.size) }
+    all.truncate(limit)
+    ScanReport {
+        path: t.path(0), size: root.alloc, logical_bytes: root.size, files: root.files.to_u64(), folders: root.dirs.to_u64(),
+        unreadable: root.errors.to_u64(), omitted: total - all.len(), entries: move all,
+    }
+}
+
+/// Every folder from `root` down that clean would delete as recognised trash, largest first.
+pub fn find_trash(root: str, limit: u64) -> TrashReport needs { World } fails { bloodlet_clean.Refused, std.sys.IoError } {
+    let t = tree(root)?
+    let g = bloodlet_clean.Guard.load()?
+    let now = now()
+    let out = TrashReport { root: t.path(0), count: 0, size: 0, items: [], omitted: 0, not_trash: 0, unreadable: t.node(0).errors.to_u64() }
+    let taken: Set<u32> = Set.new()
+    // The root can itself be trash; `find_named` looks only inside it.
+    let ids: Vec<u32> = [0]
+    ids.append_copy(t.find_named(["target", "node_modules", "__pycache__", ".next", ".turbo"]))
+    for id in ids {
+        // Parents come first, so trash inside trash is already covered.
+        let up = id
+        while up != 0 && !taken.contains(up) { up = t.node(up).parent }
+        if taken.contains(up) { continue }
+        let i = bloodlet_clean.judge(g, bloodlet_clean.Want { path: t.path(id) })
+        if !(i.action is .Delete) {
+            if id != 0 { out.not_trash += 1 }
+            continue
+        }
+        let _ = taken.insert(id)
+        out.items.push(TrashFolder { size: unique(i.path), path: i.path.clone(), kind: i.kind.clone(), changed_hours_ago: hours_since(now, t.node(id).modified) })
+    }
+    for i in out.items { out.size += i.size }
+    out.count = out.items.len()
+    out.items.sort_by { a, b => b.size.cmp(a.size) }
+    out.items.truncate(limit)
+    out.omitted = out.count - out.items.len()
+    out
+}
+
+priv fn logged_folder(g: bloodlet_clean.Guard, now: u64, e: bloodlet_clean.Entry) -> LoggedFolder needs { World } {
+    let i = bloodlet_clean.judge(g, bloodlet_clean.Want { path: e.path.clone() })
+    LoggedFolder {
+        id: e.id.clone(), path: e.path.clone(), project: e.project.clone(), kind: e.kind.clone(), note: e.note.clone(), agent: e.by.clone(),
+        status: e.status, detail: e.detail.clone(), action: i.action, reason: i.reason.clone(),
+        // Never measure what is refused: that could be a whole drive.
+        size: if i.action is .Refused { 0 } else { unique(e.path) }
+        updated_hours_ago: hours_since(now, (e.time / 1000).to_i64()), freed_approx: e.freed_approx,
+    }
+}
+
+/// Logs a folder that clean would accept, and says what clean would do to it.
+pub fn log_trash(t: bloodlet_clean.Trash) -> LoggedFolder needs { World } fails { bloodlet_clean.Refused, std.sys.IoError } {
+    let g = bloodlet_clean.Guard.load()?
+    let i = bloodlet_clean.judge(g, bloodlet_clean.Want { path: t.path.clone() })
+    if i.action is .Refused { fail refused("not logged, because clean would refuse this folder: ${i.reason}") }
+    let real = bloodlet_clean.Trash { path: i.path.clone(), project: t.project.clone(), kind: t.kind.clone(), note: t.note.clone(), by: t.by.clone() }
+    logged_folder(g, now(), bloodlet_clean.log(real)?)
+}
+
+/// The log, newest first. Empty `project` and `.None` mean all.
+pub fn list_trash(project: str, status: Option<bloodlet_clean.Status>, limit: u64) -> LogReport needs { World } fails { bloodlet_clean.Refused, std.sys.IoError } {
+    let g = bloodlet_clean.Guard.load()?
+    let entries = bloodlet_clean.list(project, status)?
+    entries.sort_by { a, b => b.time.cmp(a.time) }
+    let now = now()
+    let out = LogReport { items: [], omitted: 0, unfinished: bloodlet_clean.unfinished()? }
+    for e in entries {
+        if out.items.len() == limit { break }
+        out.items.push(logged_folder(g, now, e))
+    }
+    out.omitted = entries.len() - out.items.len()
+    out
+}
+
+priv fn within(path: str, base: str) -> bool { std.text.lower("$path\\").starts_with(std.text.lower("$base\\")) }
+
+/// Plans the cleaning of logged ids and folder paths. A folder nobody logged is only accepted when
+/// it is recognised trash.
+pub fn preview_clean(ids: [str], paths: [str]) -> PlanReport needs { World } fails { bloodlet_clean.Refused, std.sys.IoError } {
+    let g = bloodlet_clean.Guard.load()?
+    let entries = bloodlet_clean.list("", .None)?
+    let out = PlanReport { plan_id: "", delete_size: 0, recycle_size: 0, items: [], unfinished: bloodlet_clean.unfinished()? }
+    let wanted: Vec<str> = []
+    for p in paths { wanted.push(p.clone()) }
+    for id in ids {
+        let found = false
+        for e in entries { if e.id == id { found = true; wanted.push(e.path.clone()) } }
+        if !found { out.items.push(PlanRow { path: id.clone(), action: .Refused, reason: "no logged entry has this id" }) }
+    }
+    let ok: Vec<str> = []
+    for w in wanted {
+        let i = bloodlet_clean.judge(g, bloodlet_clean.Want { path: w.clone() })
+        // Entries that say cleaned may have been made by clean itself, not by someone calling it trash.
+        let logged = false
+        for e in entries { if e.status is .Logged | .Failed && std.text.lower(e.path) == std.text.lower(i.path) { logged = true } }
+        if i.action is .Refused {
+            out.items.push(PlanRow { path: i.path.clone(), action: .Refused, reason: i.reason.clone() })
+        } else if i.action is .Recycle && !logged {
+            out.items.push(PlanRow { path: i.path.clone(), action: .Refused, reason: "not recognised as build trash: log it first if it really is trash" })
+        } else {
+            ok.push(i.path.clone())
+        }
+    }
+    // Shortest first, so a folder is seen before anything inside it.
+    ok.sort_by { a, b => a.len().cmp(b.len()) }
+    let wants: Vec<bloodlet_clean.Want> = []
+    for p in ok {
+        let covered = false
+        for w in wants { if within(p, w.path) { covered = true } }
+        if !covered { wants.push(bloodlet_clean.Want { path: p.clone() }) }
+    }
+    if wants.is_empty() && out.unfinished.is_empty() { return out }
+    let plan = bloodlet_clean.preview(wants)?
+    out.plan_id = plan.id.clone()
+    for i in plan.items {
+        let size = if i.action is .Refused { 0 } else { unique(i.path) }
+        if i.action is .Delete { out.delete_size += size }
+        if i.action is .Recycle { out.recycle_size += size }
+        out.items.push(PlanRow { path: i.path.clone(), action: i.action, kind: i.kind.clone(), reason: i.reason.clone(), size })
+    }
+    out
+}
+
+/// Carries out a plan from `preview_clean`, then finishes deletions that were interrupted earlier.
+pub fn clean(plan_id: str) -> CleanReport needs { World } fails { bloodlet_clean.Refused, std.sys.IoError } {
+    let results = bloodlet_clean.execute(plan_id)?
+    // The plan is done; trouble with old leftovers must not hide its results. They stay listed.
+    let recovered = (try bloodlet_clean.recover()).ok() ?? []
+    let out = CleanReport { cleaned: 0, recycled: 0, failed: 0, freed_approx: 0, results: [], recovered: [] }
+    for o in results {
+        match o.status {
+            .Cleaned => out.cleaned += 1
+            .Recycled => out.recycled += 1
+            _ => out.failed += 1
+        }
+        out.freed_approx += o.freed_approx
+    }
+    for o in recovered { out.freed_approx += o.freed_approx }
+    out.results = move results
+    out.recovered = move recovered
+    out
+}

@@ -1,0 +1,569 @@
+/// Folder-size scanner: a parallel walk that keeps one small node per folder.
+///
+/// Totals count every name, so a file with two hardlinks inside the scan counts twice, as
+/// Explorer does; `unique_size` counts each file once. Sizes come from the folder listing.
+/// shortcut: NTFS refreshes a listing's size only for the name a file was written through, so
+/// other hardlinks to it can show an old size; open files by handle if that ever matters.
+namespace bloodlet_scan
+
+const LARGEST_KEPT: u64 = 1000
+const RELAXED: std.sync.Ordering = .Relaxed
+
+/// Live counters and the cancel switch. Wrap it in `Shared.new(Progress.new())` to use it from
+/// a UI thread while the scan runs.
+pub struct Progress {
+    priv files: Atomic<u64>
+    priv alloc: Atomic<u64>
+    priv cancelled: Atomic<bool>
+}
+
+pub fn Progress.new() -> Progress {
+    Progress { files: Atomic.new(0), alloc: Atomic.new(0), cancelled: Atomic.new(false) }
+}
+pub fn Progress.cancel(p: Progress) { p.cancelled.store(true, RELAXED) }
+pub fn Progress.is_cancelled(p: Progress) -> bool { p.cancelled.load(RELAXED) }
+pub fn Progress.files_seen(p: Progress) -> u64 { p.files.load(RELAXED) }
+pub fn Progress.alloc_seen(p: Progress) -> u64 { p.alloc.load(RELAXED) }
+
+@derive(Eq, Show)
+pub enum ScanError {
+    Cancelled
+    /// The root itself cannot be read; `code` is the Win32 error.
+    BadRoot { path: str, code: u32 }
+}
+
+/// One folder. Counts and sizes cover the whole subtree. Times are Unix seconds.
+@derive(Copy)
+pub struct Node {
+    pub parent: u32
+    /// Logical bytes.
+    pub size: u64
+    /// Bytes taken on disk.
+    pub alloc: u64
+    pub files: u32
+    /// Folders below this one.
+    pub dirs: u32
+    /// Folders here or below that could not be fully read.
+    pub errors: u32
+    /// Newest change to anything here or below.
+    pub modified: i64
+    priv own_modified: i64
+    priv name_at: u32
+    priv name_units: u32
+    priv kids_at: u32
+    priv kids: u32
+}
+
+pub struct BigFile {
+    /// Id of the folder that holds the file.
+    pub dir: u32
+    pub name: str
+    pub size: u64
+    pub alloc: u64
+    pub modified: i64
+}
+
+/// Folder ids are `0..len()`, 0 is the root, and a parent's id is below its children's.
+pub struct Tree {
+    priv root: Vec<u16>
+    priv nodes: Vec<Node>
+    priv names: Vec<u16>
+    priv kids: Vec<u32>
+    priv biggest: Vec<BigFile>
+    /// `biggest` holds every file that takes more than this.
+    priv floor: u64
+}
+
+const NO_NODE: u32 = 0xFFFF_FFFF
+
+priv struct Job { id: u32, parent: u32, modified: i64, path: Vec<u16>, name_units: u32 }
+
+@derive(Copy)
+priv struct FileId { id: u64, size: u64, alloc: u64 }
+
+/// What one worker collected; nothing in it is shared while the walk runs.
+priv struct Found {
+    ids: Vec<u32>
+    nodes: Vec<Node>
+    names: Vec<u16>
+    biggest: Vec<BigFile>
+    file_ids: Vec<FileId>
+    root_error: u32
+}
+
+/// Work the walkers share. `open` counts folders found but not finished; 0 means done.
+priv struct Queue {
+    jobs: Mutex<Vec<Job>>
+    waiting: Atomic<u64>
+    next_id: Atomic<u32>
+    open: Atomic<u64>
+}
+
+priv fn work(q: Queue, p: Progress, keep_ids: bool) -> Found needs { Kernel32 } {
+    let out = Found { ids: [], nodes: [], names: [], biggest: [], file_ids: [], root_error: 0 }
+    let mine: Vec<Job> = []
+    let buf: Vec<u8> = Vec.filled(BUF_BYTES, 0)
+    let idle = false
+    while !p.is_cancelled() {
+        if mine.is_empty() {
+            q.jobs.with { mut shared =>
+                let take = (shared.len() + 15) / 16
+                for _ in 0..take { if (try shared.pop()).ok() is .Some(j) { mine.push(move j) } }
+            }
+        }
+        let .Ok(job) = try mine.pop() else {
+            if q.open.load(.Acquire) == 0 { break }
+            if !idle {
+                idle = true
+                let _ = q.waiting.fetch_add(1, RELAXED)
+            }
+            // Not sleep(1): that made small scans up to 15 ms slower and saved no CPU time on large ones.
+            Kernel32.sleep(0)
+            continue
+        }
+        if idle {
+            idle = false
+            let _ = q.waiting.fetch_sub(1, RELAXED)
+        }
+        walk_one(q, p, keep_ids, move job, mut mine, mut buf, mut out)
+        if mine.len() > 1 && q.waiting.load(RELAXED) > 0 {
+            // The oldest half sits nearest the root, so it holds the most work.
+            let keep = mine.len() / 2
+            let rest: Vec<Job> = []
+            for _ in 0..keep { if (try mine.pop()).ok() is .Some(j) { rest.push(move j) } }
+            rest.reverse()
+            q.jobs.with { mut shared => shared.append_move(move mine) }
+            mine = move rest
+        }
+    }
+    out
+}
+
+priv fn walk_one(q: Queue, p: Progress, keep_ids: bool, move job: Job, mut mine: Vec<Job>, mut buf: Vec<u8>, mut out: Found) needs { Kernel32 } {
+    let n = Node {
+        parent: job.parent, size: 0, alloc: 0, files: 0, dirs: 0, errors: 0,
+        modified: job.modified, own_modified: 0,
+        name_at: out.names.len().to_u32(), name_units: job.name_units, kids_at: 0, kids: 0,
+    }
+    let path = move job.path
+    push_all(mut out.names, path.view_of()[path.len() - job.name_units.to_u64()..path.len()])
+    let base = path.clone()
+    if base[base.len() - 1] != '\\' { base.push('\\') }
+    let id = job.id
+    let error = each_entry(mut path, mut buf, { b, e =>
+        if e.is_dir {
+            if !e.closed {
+                let child = base.clone()
+                push_name(b, e, mut child)
+                let _ = q.open.fetch_add(1, RELAXED)
+                mine.push(Job {
+                    id: q.next_id.fetch_add(1, RELAXED), parent: id, modified: e.modified,
+                    path: move child, name_units: e.units.to_u32(),
+                })
+            }
+        } else {
+            n.files += 1
+            n.size += e.size
+            n.alloc += e.alloc
+            if e.modified > n.modified { n.modified = e.modified }
+            if keep_ids {
+                out.file_ids.push(FileId { id: e.file_id, size: e.size, alloc: e.alloc })
+            } else if out.biggest.len() < LARGEST_KEPT || e.alloc > out.biggest[LARGEST_KEPT - 1].alloc {
+                let name: Vec<u16> = []
+                push_name(b, e, mut name)
+                keep_big(mut out.biggest, BigFile {
+                    dir: id, name: std.utf16.utf16_to_utf8_lossy(name), size: e.size, alloc: e.alloc,
+                    modified: e.modified,
+                })
+            }
+        }
+    })
+    if error != 0 {
+        n.errors = 1
+        if id == 0 { out.root_error = error }
+    }
+    n.own_modified = n.modified
+    let _ = p.files.fetch_add(n.files.to_u64(), RELAXED)
+    let _ = p.alloc.fetch_add(n.alloc, RELAXED)
+    out.ids.push(id)
+    out.nodes.push(n)
+    // Children were counted above, so `open` reaches 0 only after the last folder.
+    let _ = q.open.fetch_sub(1, .Release)
+}
+
+/// Keeps `v` sorted, largest first.
+priv fn keep_big(mut v: Vec<BigFile>, move f: BigFile) {
+    v.insert_top_k(move f, LARGEST_KEPT, { a, b => a.alloc > b.alloc })
+}
+
+priv fn walk(root: [u16], shown: str, p: Progress, keep_ids: bool) -> Vec<Found> needs { Kernel32, std.tasks.Tasks } fails { ScanError } {
+    if root.len() == 0 { fail .BadRoot { path: shown.clone(), code: 3 } }
+    let first = Job { id: 0, parent: NO_NODE, modified: 0, path: root.to_vec(), name_units: 0 }
+    let jobs: Vec<Job> = []
+    jobs.push(move first)
+    let q = Queue { jobs: Mutex.new(move jobs), waiting: Atomic.new(0), next_id: Atomic.new(1), open: Atomic.new(1) }
+    let all = std.tasks.Tasks.width()
+    // The walkers never give up their pool slot. One stays free, or a small scan beside a long one
+    // would wait for seconds just to start.
+    let width: u64 = if all > 1 { all - 1 } else { 1 }
+    let found = std.tasks.for_n_bounded(width, width, { _ => work(q, p, keep_ids) })
+    let Queue { jobs, .. } = move q
+    let _ = Mutex.into_inner(move jobs)
+    if p.is_cancelled() { fail .Cancelled }
+    for f in found {
+        if f.root_error != 0 { fail .BadRoot { path: shown.clone(), code: f.root_error } }
+    }
+    found
+}
+
+/// Scans everything under `root` on all threads but one. Junctions and symlinks are never entered, not
+/// even as the root (it then scans as empty), and are not counted. Cloud files that are not on
+/// this disk count by the space they take here.
+/// shortcut: near the limit of listing folders one by one (about 97% of its CPU time is inside
+/// Windows); reading the NTFS file table directly would be faster but needs admin rights.
+pub fn scan(root: str, p: Progress) -> Tree needs { Kernel32, std.tasks.Tasks } fails { ScanError } {
+    let wide = verbatim(root)
+    let found = walk(wide.view_of(), root, p, false)?
+    let total: u64 = 0
+    for f in found { total += f.ids.len() }
+    let blank = Node {
+        parent: NO_NODE, size: 0, alloc: 0, files: 0, dirs: 0, errors: 0, modified: 0, own_modified: 0,
+        name_at: 0, name_units: 0, kids_at: 0, kids: 0,
+    }
+    let t = Tree { root: move wide, nodes: Vec.filled(total, blank), names: [], kids: Vec.filled(total, 0), biggest: [], floor: 0 }
+    for f in move found {
+        let shift = t.names.len().to_u32()
+        for i in 0..f.ids.len() {
+            let n = f.nodes[i]
+            n.name_at += shift
+            t.nodes[f.ids[i].to_u64()] = n
+        }
+        t.names.append_copy(f.names)
+        add_big(mut t, f.biggest)
+    }
+    t.add_up()
+    t
+}
+
+/// Adds files to the largest ones, less those too small to say whether others were left out before.
+priv fn add_big(mut t: Tree, files: Vec<BigFile>) {
+    for f in files { if f.alloc > t.floor { keep_big(mut t.biggest, f.clone()) } }
+    if t.biggest.len() == LARGEST_KEPT { t.floor = t.biggest[LARGEST_KEPT - 1].alloc }
+}
+
+/// Rolls totals up to the parents and lists each folder's children, largest first.
+priv fn Tree.add_up(mut t: Tree) {
+    let len = t.nodes.len()
+    for back in 1..len {
+        let n = t.nodes[len - back]
+        let up = n.parent.to_u64()
+        t.nodes[up].size += n.size
+        t.nodes[up].alloc += n.alloc
+        t.nodes[up].files += n.files
+        t.nodes[up].dirs += n.dirs + 1
+        t.nodes[up].errors += n.errors
+        if n.modified > t.nodes[up].modified { t.nodes[up].modified = n.modified }
+        t.nodes[up].kids += 1
+    }
+    let at: u32 = 0
+    for i in 0..len {
+        t.nodes[i].kids_at = at
+        at += t.nodes[i].kids
+        t.nodes[i].kids = 0
+    }
+    // Filling in size order leaves every folder's children sorted.
+    let order: Vec<(u64, u32)> = Vec.with_capacity(len)
+    for i in 1..len { order.push((t.nodes[i].alloc, i.to_u32())) }
+    order.sort_unstable_by { a, b => b.0.cmp(a.0) }
+    for o in order {
+        let up = t.nodes[o.1.to_u64()].parent.to_u64()
+        t.kids[(t.nodes[up].kids_at + t.nodes[up].kids).to_u64()] = o.1
+        t.nodes[up].kids += 1
+    }
+}
+
+/// Number of folder ids, including removed ones.
+pub fn Tree.len(t: Tree) -> u32 { t.nodes.len().to_u32() }
+pub fn Tree.node(t: Tree, id: u32) -> Node { t.nodes[id.to_u64()] }
+/// False once the folder was removed from the tree.
+pub fn Tree.is_live(t: Tree, id: u32) -> bool { id == 0 || t.nodes[id.to_u64()].parent != NO_NODE }
+
+/// A folder's children, largest on disk first.
+pub fn Tree.children(t: Tree, id: u32) -> [u32] {
+    let n = t.nodes[id.to_u64()]
+    t.kids.view_of()[n.kids_at.to_u64()..(n.kids_at + n.kids).to_u64()]
+}
+
+/// The folder's own name; the full path for the root.
+pub fn Tree.name(t: Tree, id: u32) -> str {
+    if id == 0 { display(t.root.view_of()) } else { std.utf16.utf16_to_utf8_lossy(t.name_units(id)) }
+}
+
+priv fn Tree.name_units(t: Tree, id: u32) -> [u16] {
+    let n = t.nodes[id.to_u64()]
+    t.names.view_of()[n.name_at.to_u64()..(n.name_at + n.name_units).to_u64()]
+}
+
+priv fn push_all(mut out: Vec<u16>, more: [u16]) { for u in more { out.push(u) } }
+
+/// Full path, ready for any Win32 or std call. It starts with `\\?\` only when it must.
+pub fn Tree.path(t: Tree, id: u32) -> str {
+    let chain: Vec<u32> = []
+    let at = id
+    while at != 0 && at != NO_NODE {
+        chain.push(at)
+        at = t.nodes[at.to_u64()].parent
+    }
+    let out = t.root.clone()
+    for back in 1..=chain.len() {
+        if out[out.len() - 1] != '\\' { out.push('\\') }
+        push_all(mut out, t.name_units(chain[chain.len() - back]))
+    }
+    display(out.view_of())
+}
+
+/// The folder at `path`, ASCII case ignored.
+pub fn Tree.find(t: Tree, path: str) -> Option<u32> {
+    // `Tree.path` gives odd names a prefix that the root may not have.
+    let root = std.utf16.utf8_to_utf16(unprefixed(t.name(0)))
+    let want = std.utf16.utf8_to_utf16(unprefixed(path))
+    if want.len() < root.len() || !same_name(want.view_of()[0..root.len()], root.view_of()) { return .None }
+    let at: u32 = 0
+    let from = root.len()
+    // "C:\\" ends in the separator that other roots are followed by.
+    if from < want.len() && root[from - 1] != '\\' {
+        if want[from] != '\\' { return .None }
+        from += 1
+    }
+    while from < want.len() {
+        let to = from
+        while to < want.len() && want[to] != '\\' { to += 1 }
+        let next: Option<u32> = .None
+        for k in t.children(at) {
+            if same_name(t.name_units(k), want.view_of()[from..to]) {
+                next = .Some(k)
+                break
+            }
+        }
+        let .Some(k) = next else { return .None }
+        at = k
+        from = to + 1
+    }
+    .Some(at)
+}
+
+priv fn unprefixed(path: str) -> str { if path.starts_with("\\\\?\\") { path[4..path.len()].clone() } else { path.clone() } }
+
+/// Every live folder with one of these names (ASCII case ignored), parents before children.
+/// This is the hook for finding trash such as `target` or `node_modules` without a new walk.
+pub fn Tree.find_named(t: Tree, names: [str]) -> Vec<u32> {
+    let wanted: Vec<Vec<u16>> = []
+    for n in names { wanted.push(std.utf16.utf8_to_utf16(n)) }
+    let hits: Vec<u32> = []
+    for id in 1..t.len() {
+        if t.is_live(id) {
+            let have = t.name_units(id)
+            for w in wanted {
+                if same_name(have, w.view_of()) { hits.push(id) }
+            }
+        }
+    }
+    hits
+}
+
+priv fn lower(c: u16) -> u16 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+priv fn same_name(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if lower(a[i]) != lower(b[i]) { return false } }
+    true
+}
+
+/// The largest files on disk, largest first.
+/// shortcut: keeps 1000 and does not refill when some go; scan again for more.
+pub fn Tree.largest(t: Tree) -> [BigFile] { t.biggest.view_of() }
+
+/// Takes a folder out of the tree after it was deleted from disk and corrects every folder
+/// above it. The root and folders already removed are ignored.
+pub fn Tree.remove(mut t: Tree, id: u32) {
+    if id == 0 || !t.is_live(id) { return }
+    t.climb(id, t.nodes[id.to_u64()], true)
+    t.bury(id)
+    t.nodes[id.to_u64()].parent = NO_NODE
+    t.drop_big()
+}
+
+/// Puts `sub`, a newer scan of the folder `id` alone, in its place and corrects every folder above
+/// it. Folder `n` of `sub`, other than its root, gets the id `n` plus the number returned.
+/// shortcut: what was below `id` keeps its ids, and so its memory, until the whole tree is
+/// replaced; compare `len` with the live folders to see when that is due.
+pub fn Tree.graft(mut t: Tree, id: u32, sub: Tree) -> u32 {
+    let shift = t.len() - 1
+    let names = t.names.len().to_u32()
+    let kids = t.kids.len().to_u32()
+    t.bury(id)
+    t.drop_big()
+    t.biggest.retain { f => f.dir != id }
+    let big: Vec<BigFile> = []
+    for f in sub.biggest { big.push(BigFile { dir: if f.dir == 0 { id } else { f.dir + shift }, ..f.clone() }) }
+    add_big(mut t, big)
+    t.names.append_copy(sub.names)
+    for k in sub.kids { t.kids.push(k + shift) }
+    for i in 1..sub.nodes.len() {
+        let n = sub.nodes[i]
+        t.nodes.push(Node { parent: if n.parent == 0 { id } else { n.parent + shift }, name_at: n.name_at + names, kids_at: n.kids_at + kids, ..n })
+    }
+    let old = t.nodes[id.to_u64()]
+    let new = sub.nodes[0]
+    // A scan does not learn when its root itself was changed.
+    let own = if old.own_modified > new.own_modified { old.own_modified } else { new.own_modified }
+    t.nodes[id.to_u64()] = Node {
+        parent: old.parent, name_at: old.name_at, name_units: old.name_units, kids_at: new.kids_at + kids
+        own_modified: own, modified: if own > new.modified { own } else { new.modified }, ..new
+    }
+    t.climb(id, old, false)
+    shift
+}
+
+/// Corrects a folder and those above it when `files` is what it holds itself by now, folders
+/// aside. Says whether its totals changed.
+pub fn Tree.set_files(mut t: Tree, id: u32, files: Vec<FileInfo>) -> bool {
+    let old = t.nodes[id.to_u64()]
+    let n = Node { size: 0, alloc: 0, files: files.len().to_u32(), ..old }
+    let big: Vec<BigFile> = []
+    for f in files {
+        n.size += f.size
+        n.alloc += f.alloc
+        if f.modified > n.own_modified { n.own_modified = f.modified }
+        big.push(BigFile { dir: id, name: f.name.clone(), size: f.size, alloc: f.alloc, modified: f.modified })
+    }
+    for k in t.children(id) {
+        let kid = t.nodes[k.to_u64()]
+        n.size += kid.size
+        n.alloc += kid.alloc
+        n.files += kid.files
+    }
+    if n.own_modified > n.modified { n.modified = n.own_modified }
+    if n.size == old.size && n.alloc == old.alloc && n.files == old.files && n.modified == old.modified { return false }
+    t.nodes[id.to_u64()] = n
+    t.biggest.retain { f => f.dir != id }
+    add_big(mut t, big)
+    t.climb(id, old, false)
+    true
+}
+
+/// Marks everything below `id` as removed.
+priv fn Tree.bury(mut t: Tree, id: u32) {
+    let dead = t.children(id).to_vec()
+    while (try dead.pop()).ok() is .Some(d) {
+        for k in t.children(d) { dead.push(k) }
+        t.nodes[d.to_u64()].parent = NO_NODE
+    }
+}
+
+/// Drops the largest files whose folder is gone.
+priv fn Tree.drop_big(mut t: Tree) {
+    let kept: Vec<BigFile> = []
+    for f in std.mem.take(mut t.biggest) { if t.is_live(f.dir) { kept.push(f.clone()) } }
+    t.biggest = move kept
+}
+
+/// Corrects every folder above `id`, whose totals were `old`, now that they changed or it is `gone`.
+priv fn Tree.climb(mut t: Tree, id: u32, old: Node, gone: bool) {
+    let none = Node { size: 0, alloc: 0, files: 0, dirs: 0, errors: 0, ..old }
+    let new = if gone { none } else { t.nodes[id.to_u64()] }
+    let child = id
+    let up = old.parent
+    let drop = gone
+    while up != NO_NODE {
+        let u = up.to_u64()
+        t.nodes[u].size = t.nodes[u].size - old.size + new.size
+        t.nodes[u].alloc = t.nodes[u].alloc - old.alloc + new.alloc
+        t.nodes[u].files = t.nodes[u].files - old.files + new.files
+        t.nodes[u].dirs = t.nodes[u].dirs - old.dirs + new.dirs
+        if gone { t.nodes[u].dirs -= 1 }
+        t.nodes[u].errors = t.nodes[u].errors - old.errors + new.errors
+        // Move `child` to where its new size belongs among its siblings, or to the end if it is gone.
+        let from = t.nodes[u].kids_at.to_u64()
+        let last = from + t.nodes[u].kids.to_u64() - 1
+        let size = t.nodes[child.to_u64()].alloc
+        let i = from
+        while t.kids[i] != child { i += 1 }
+        while i < last && (drop || t.nodes[t.kids[i + 1].to_u64()].alloc > size) {
+            t.kids[i] = t.kids[i + 1]
+            i += 1
+        }
+        while !drop && i > from && t.nodes[t.kids[i - 1].to_u64()].alloc < size {
+            t.kids[i] = t.kids[i - 1]
+            i -= 1
+        }
+        t.kids[i] = child
+        if drop { t.nodes[u].kids -= 1 }
+        drop = false
+        let newest = t.nodes[u].own_modified
+        for k in t.nodes[u].kids_at..t.nodes[u].kids_at + t.nodes[u].kids {
+            let m = t.nodes[t.kids[k.to_u64()].to_u64()].modified
+            if m > newest { newest = m }
+        }
+        t.nodes[u].modified = newest
+        child = up
+        up = t.nodes[u].parent
+    }
+}
+
+pub struct FileInfo {
+    pub name: str
+    pub size: u64
+    pub alloc: u64
+    pub modified: i64
+}
+
+/// The files directly in a folder, read from disk now, largest on disk first.
+pub fn list_files(dir: str) -> Vec<FileInfo> needs { Kernel32 } fails { ScanError } {
+    let path = verbatim(dir)
+    if path.is_empty() { fail .BadRoot { path: dir.clone(), code: 3 } }
+    let buf: Vec<u8> = Vec.filled(BUF_BYTES, 0)
+    let files: Vec<FileInfo> = []
+    let error = each_entry(mut path, mut buf, { b, e =>
+        if !e.is_dir {
+            let name: Vec<u16> = []
+            push_name(b, e, mut name)
+            files.push(FileInfo { name: std.utf16.utf16_to_utf8_lossy(name), size: e.size, alloc: e.alloc, modified: e.modified })
+        }
+    })
+    if error != 0 { fail .BadRoot { path: dir.clone(), code: error } }
+    files.sort_by { a, b => b.alloc.cmp(a.alloc) }
+    files
+}
+
+/// `names` counts every hardlink, `files` each file once; sizes count each file once.
+@derive(Copy)
+pub struct UniqueSize {
+    pub names: u64
+    pub files: u64
+    pub size: u64
+    pub alloc: u64
+    pub errors: u64
+}
+
+/// Size of a subtree with hardlinked files counted once, from a fresh walk.
+/// Deleting the subtree can free less: a file may also be linked from outside it.
+/// shortcut: 64-bit file ids are unique on NTFS but not on ReFS, use 128-bit ids there.
+pub fn unique_size(root: str, p: Progress) -> UniqueSize needs { Kernel32, std.tasks.Tasks } fails { ScanError } {
+    let wide = verbatim(root)
+    let all: Vec<FileId> = []
+    let u = UniqueSize { names: 0, files: 0, size: 0, alloc: 0, errors: 0 }
+    for f in walk(wide.view_of(), root, p, true)? {
+        all.append_copy(f.file_ids)
+        for n in f.nodes { u.errors += n.errors.to_u64() }
+    }
+    u.names = all.len()
+    all.sort_unstable_by { a, b => if a.id == b.id { b.size.cmp(a.size) } else { a.id.cmp(b.id) } }
+    for i in 0..all.len() {
+        if i == 0 || all[i].id != all[i - 1].id {
+            u.files += 1
+            u.size += all[i].size
+            u.alloc += all[i].alloc
+        }
+    }
+    u
+}

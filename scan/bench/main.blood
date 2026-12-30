@@ -1,0 +1,31 @@
+/// `bloodlet_scan_bench PATH [unique]`: scans a folder and prints totals and timings. Read-only.
+namespace bloodlet_scan_bench
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: bloodlet_scan PATH [unique]")
+        return 2
+    }
+    provide { std.tasks.PoolTasks, bloodlet_scan.Kernel32 } {
+        let p = bloodlet_scan.Progress.new()
+        let start = std.perf.now_ns()
+        try {
+            if args.len() > 1 {
+                let u = bloodlet_scan.unique_size(args[0], p)?
+                std.sys.Stdio.eprintln("names ${u.names} files ${u.files} size ${u.size} alloc ${u.alloc} errors ${u.errors}")
+            } else {
+                let t = bloodlet_scan.scan(args[0], p)?
+                let n = t.node(0)
+                std.sys.Stdio.eprintln("files ${n.files} dirs ${n.dirs} size ${n.size} alloc ${n.alloc} errors ${n.errors}")
+            }
+            std.sys.Stdio.eprintln("ms ${(std.perf.now_ns() - start) / 1_000_000}")
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("$e")
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,455 @@
+/// Everything the window knows about disks: drives, scans, the trash list, and cleaning. Runs on the
+/// worker thread. Only bloodlet_clean deletes, and only through its preview and execute.
+namespace bloodlet_gui.data
+
+pub shareable extern service Win {
+    fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    fn current_thread() -> u64 = "GetCurrentThread"
+    fn set_thread_priority(thread: u64, level: i32) -> i32 = "SetThreadPriority"
+    fn open(@ptr path: [u16], folder: i32) -> i32 = "bloodlet_open"
+    fn reveal(@ptr path: [u16]) -> i32 = "bloodlet_reveal"
+    fn terminal(@ptr dir: [u16]) -> i32 = "bloodlet_terminal"
+    fn menu_key() -> i32 = "bloodlet_menu_key"
+    fn title_bar(window: u64, height: f32, x: f32, w: f32) -> i32 = "bloodlet_title_bar"
+}
+
+pub bundle Host = { bloodlet_clean.Host, bloodlet_scan.Kernel32, std.tasks.Tasks, Win }
+
+const DRIVE_FIXED: u32 = 3
+
+pub struct Drive {
+    pub name: str
+    pub free: u64
+    pub total: u64
+}
+
+pub struct Trash {
+    pub path: str
+    pub project: str
+    pub kind: str
+    /// Bytes on disk.
+    pub size: u64
+    pub files: u64 = 0
+    /// Unix seconds.
+    pub modified: i64
+    /// Who logged it, or empty when only the scan recognised it.
+    pub logged_by: str = ""
+    /// The scan recognised it, logged or not.
+    pub found: bool = false
+    /// Changed in the last days, so it may still be in use.
+    pub recent: bool = false
+    /// Its folder in the scanned tree.
+    pub node: Option<u32> = .None
+}
+
+/// A folder or file the person picked to delete.
+pub struct Target {
+    pub path: str
+    /// The file's name, or empty for a folder.
+    pub file: str = ""
+    /// Bytes on disk.
+    pub size: u64
+    pub files: u64
+}
+
+/// The folder that holds the file.
+pub fn Target.dir(t: Target) -> str {
+    let end = t.path.len() - t.file.len() - 1
+    // "C:" alone would be the current folder on C:.
+    if t.path.byte(end - 1) == ':' { t.path[0..end + 1].clone() } else { t.path[0..end].clone() }
+}
+
+/// What bloodlet_clean's preview said about one target.
+pub struct Check {
+    /// Measured again just now. `item.path` is the resolved path and may be spelled differently.
+    pub target: Target
+    /// The size the scan had for it.
+    pub was: u64 = 0
+    /// The plan that holds only this item: one each, so that a clean can be followed and stopped.
+    pub plan: str
+    pub item: bloodlet_clean.Item
+    /// Picked by hand, so the plan is one that only `execute_by_hand` takes.
+    pub hand: bool = false
+}
+
+pub enum Job {
+    Load
+    Scan { root: str }
+    /// Scans the folder `dir` alone, which is inside the scanned folder `root`.
+    Refresh { root: str, dir: str }
+    /// `hand` is how, for something picked by hand; checked trash has none.
+    Check { items: Vec<bloodlet_gui.data.Target>, hand: Option<bloodlet_clean.ByHand> }
+    Clean { checks: Vec<bloodlet_gui.data.Check> }
+    /// The files directly in the folder `dir`.
+    Files { dir: str }
+    Open { path: str, folder: bool }
+    Reveal { path: str }
+    Terminal { dir: str }
+}
+
+pub enum Event {
+    Drives { drives: Vec<bloodlet_gui.data.Drive> }
+    /// What may never be deleted, so that the menu can say so before anyone tries.
+    Guarded { guard: bloodlet_clean.Guard }
+    /// Counts of interrupted deletions: those the command line finishes, and those made by hand.
+    Loaded { trash: Vec<bloodlet_gui.data.Trash>, unfinished: u64, unfinished_by_hand: u64 }
+    Progress { files: u64, bytes: u64 }
+    /// The scan has read every folder and looks for trash in them.
+    Finding
+    Scanned { tree: bloodlet_scan.Tree, trash: Vec<bloodlet_gui.data.Trash> }
+    Stopped
+    Failed { reason: str }
+    Refreshed { dir: str, tree: bloodlet_scan.Tree, trash: Vec<bloodlet_gui.data.Trash> }
+    /// `path`, the folder to refresh or one above it, is no longer there, or is a link by now.
+    Vanished { path: str }
+    /// `reason` is empty when it was stopped.
+    Unrefreshed { reason: str }
+    Checking { path: str }
+    Checked { checks: Vec<bloodlet_gui.data.Check> }
+    Cleaning { path: str }
+    /// How much the drive's free space grew since the item was started.
+    Freed { bytes: u64 }
+    /// `done[i]` belongs to the job's `checks[i]`; shorter than it after a stop. `recovered` are
+    /// earlier deletions by hand that were interrupted and are now finished, or still are not, and
+    /// `unfinished` is how many are left. `gone[i]`: nothing is at the path of `done[i]` any more.
+    Cleaned { done: Vec<bloodlet_clean.Outcome>, gone: Vec<bool>, unfinished: u64, recovered: Vec<bloodlet_clean.Outcome> }
+    Files { dir: str, files: Vec<bloodlet_scan.FileInfo>, error: str }
+    /// Windows was asked to open something; `error` is empty when it did.
+    Shown { error: str }
+}
+
+/// Every job ends with exactly one of these.
+pub fn Event.ends_job(e: Event) -> bool {
+    !(e is .Drives { .. } | .Guarded { .. } | .Progress { .. } | .Finding | .Checking { .. } | .Cleaning { .. } | .Freed { .. })
+}
+
+priv fn post(out: std.sync.Channel<Event>, move ev: Event) { let _ = out.send(move ev) }
+
+/// Runs one job. `stop` ends a scan at once, and a check or a clean after the item it is on.
+pub fn run(move job: Job, stop: std.sync.Atomic<bool>, out: std.sync.Channel<Event>) needs { Host } {
+    match move job {
+        .Load => {
+            post(out, .Drives { drives: drives() })
+            if (try bloodlet_clean.Guard.load()).ok() is .Some(guard) { post(out, .Guarded { guard: move guard }) }
+            let unfinished = ((try bloodlet_clean.unfinished()).ok() ?? []).len()
+            post(out, .Loaded { trash: with_logged([], .None, stop, out), unfinished, unfinished_by_hand: unfinished_by_hand() })
+        }
+        .Scan { root } => {
+            // A scan of a link is empty, which looks like a success.
+            if (try std.sys.Fs.lstat(root)).ok() is .Some(st) && st.kind is .Symlink {
+                post(out, .Failed { reason: "$root is a link. Scan the folder it points to." })
+                return
+            }
+            match try watched_scan(root, stop, out, true) {
+                .Ok(tree) => {
+                    post(out, .Finding)
+                    let found = find_trash(tree, stop)
+                    let trash = with_logged(move found, .Some(tree), stop, out)
+                    post(out, if stop.load(.Acquire) { .Stopped } else { .Scanned { tree: move tree, trash: move trash } })
+                }
+                .Err(.Cancelled) => post(out, .Stopped)
+                .Err(.BadRoot { path, code }) => {
+                    post(out, .Failed { reason: "Cannot open $path. Check that the folder exists and that you may read it (Windows error $code)." })
+                }
+            }
+        }
+        .Refresh { root, dir } => {
+            if gone_at(root, dir) is .Some(path) {
+                post(out, .Vanished { path })
+                return
+            }
+            match try watched_scan(dir, stop, out, false) {
+                .Ok(tree) => {
+                    let found = find_trash(tree, stop)
+                    let trash = with_logged(move found, .Some(tree), stop, out)
+                    post(out, if stop.load(.Acquire) { .Unrefreshed { reason: "" } } else { .Refreshed { dir, tree: move tree, trash: move trash } })
+                }
+                .Err(.Cancelled) => post(out, .Unrefreshed { reason: "" })
+                .Err(.BadRoot { path, code }) => post(out, .Unrefreshed { reason: "Cannot read $path (Windows error $code)" })
+            }
+        }
+        .Check { items, hand } => {
+            let checks: Vec<Check> = []
+            for t in items {
+                if stop.load(.Acquire) { break }
+                post(out, .Checking { path: t.path.clone() })
+                checks.push(check(t, hand, stop, out))
+            }
+            post(out, .Checked { checks: move checks })
+        }
+        .Clean { checks } => {
+            let done: Vec<bloodlet_clean.Outcome> = []
+            let gone: Vec<bool> = []
+            let recovered: Vec<bloodlet_clean.Outcome> = []
+            for c in checks {
+                if stop.load(.Acquire) { break }
+                post(out, .Cleaning { path: c.item.path.clone() })
+                if c.hand && c.item.action is .Delete { recovered = (try bloodlet_clean.recover_by_hand()).ok() ?? [] }
+                done.push(watched_clean(c, out))
+                gone.push((try std.sys.Fs.lstat(c.item.path)).err() is .Some(e) && e.kind is .NotFound)
+            }
+            post(out, .Drives { drives: drives() })
+            post(out, .Cleaned { done: move done, gone: move gone, unfinished: unfinished_by_hand(), recovered: move recovered })
+        }
+        .Files { dir } => match try bloodlet_scan.list_files(dir) {
+            .Ok(files) => post(out, .Files { dir, files: move files, error: "" })
+            .Err(_) => post(out, .Files { dir, files: [], error: "Cannot read the files in $dir" })
+        }
+        .Open { path, folder } => post(out, .Shown { error: shown(Win.open(std.sys.utf8_to_utf16_nul(path), if folder { 1 } else { 0 })) })
+        .Reveal { path } => post(out, .Shown { error: shown(Win.reveal(std.sys.utf8_to_utf16_nul(path))) })
+        .Terminal { dir } => post(out, .Shown { error: shown(Win.terminal(std.sys.utf8_to_utf16_nul(dir))) })
+    }
+}
+
+fn unfinished_by_hand() -> u64 needs { Host } { ((try bloodlet_clean.unfinished_by_hand()).ok() ?? []).len() }
+
+/// The first folder on the way from `root` down to `dir` that is not there or no folder any more.
+/// A scan never lists links, so a folder that became one has to go.
+fn gone_at(root: str, dir: str) -> Option<str> needs { std.sys.Fs } {
+    let at = root.clone()
+    // Odd names give a path a prefix that its root does not have.
+    if dir.starts_with("\\\\?\\") && !root.starts_with("\\\\?\\") { at = "\\\\?\\$root" }
+    let rest = dir[at.len()..dir.len()].clone()
+    for part in rest.split("\\") {
+        if part.is_empty() { continue }
+        at = bloodlet_gui.file_path(at, part)
+        match try std.sys.Fs.lstat(at) {
+            .Ok(st) => if st.kind is .Symlink | .File { return .Some(at) }
+            .Err(e) => if e.kind is .NotFound | .NotDir { return .Some(at) }
+        }
+    }
+    .None
+}
+
+/// Words for an answer from open_win.c, empty when it worked.
+fn shown(code: i32) -> str {
+    match code {
+        0 => ""
+        1 => "It changed since the scan, so it was not opened"
+        2 => NEVER_RUN
+        _ => {
+            let hex = std.bytes.Bytes.new()
+            hex.push_hex(code.to_u32().to_u64(), 8, .Lower)
+            "Windows could not open it (0x${hex.to_str() ?? ""})"
+        }
+    }
+}
+
+pub const NEVER_RUN: str = "Runs code: only shown in Explorer"
+
+/// Whether opening a file of this name would run something: a program, script, shortcut or installer.
+/// open_win.c also asks Windows, whose own list is shorter.
+pub fn runs(name: str) -> bool {
+    let n = std.text.lower(name)
+    // Windows ignores these at the end of a name.
+    while n.ends_with(".") || n.ends_with(" ") { n = n[0..n.len() - 1].clone() }
+    let parts = n.split(".")
+    if parts.len() < 2 { return false }
+    " ${RUNS} ".contains(" ${parts[parts.len() - 1]} ")
+}
+
+const RUNS: str = "exe com scr pif bat cmd ps1 psm1 psd1 ps1xml psc1 vb vbs vbe js jse mjs cjs ws wsf wsh wsc sct hta cpl msc jar py pyw pyc pyz pyzw rb rbw pl php lua tcl ahk au3 sh bash zsh fish nu lnk url website appref-ms application msi msp mst msix msixbundle appx appxbundle appinstaller inf reg gadget chm hlp dll ocx sys drv xll diagcab settingcontent-ms library-ms search-ms searchconnector-ms theme themepack scf job"
+
+fn drives() -> Vec<Drive> needs { Win, bloodlet_clean.Shell } {
+    let out: Vec<Drive> = []
+    for name in "C D E F G H I J K L M N O P Q R S T U V W X Y Z A B".split(" ") {
+        let wide = std.sys.utf8_to_utf16_nul("$name:\\")
+        let avail: u64 = 0
+        let total: u64 = 0
+        let free: u64 = 0
+        if Win.drive_type(wide) == DRIVE_FIXED && bloodlet_clean.Shell.free_space(wide, mut avail, mut total, mut free) != 0 {
+            out.push(Drive { name: "$name:", free, total })
+        }
+    }
+    out
+}
+
+fn watched_scan(root: str, stop: std.sync.Atomic<bool>, out: std.sync.Channel<Event>, show: bool) -> bloodlet_scan.Tree
+    needs { Host } fails { bloodlet_scan.ScanError } {
+    watched(stop, out, show, { p => try bloodlet_scan.scan(root, p) })?
+}
+
+/// Scans on the pool while this thread passes on progress (when `show`) and the stop request.
+fn watched<T>(stop: std.sync.Atomic<bool>, out: std.sync.Channel<Event>, show: bool, work: bloodlet_scan.Progress -> Result<T, bloodlet_scan.ScanError>) -> T
+    needs { Host } fails { bloodlet_scan.ScanError } {
+    let p = bloodlet_scan.Progress.new()
+    let r = scope {
+        let task = fork { work(p) }
+        // A small folder takes less than a millisecond, and there can be thousands of them to check.
+        let wait: i64 = 1
+        while !std.tasks.Task.is_finished(task) {
+            if stop.load(.Acquire) { p.cancel() }
+            if show { post(out, .Progress { files: p.files_seen(), bytes: p.alloc_seen() }) }
+            std.sys.Clock.sleep(std.time.millis(wait))
+            wait = std.num.min(wait * 2, 20)
+        }
+        std.tasks.Task.join_ok(move task)
+    }
+    (move r)?
+}
+
+fn kind_text(kind: str) -> str {
+    match kind {
+        "rust_target" => "Rust build"
+        "node_modules" => "Packages"
+        "pycache" => "Python cache"
+        "next" => "Web build"
+        "turbo" => "Web cache"
+        _ => kind.clone()
+    }
+}
+
+/// Whether the folder `id` or one above it is among `taken`.
+pub fn is_inside(t: bloodlet_scan.Tree, id: u32, taken: Set<u32>) -> bool {
+    let at = id
+    while !taken.contains(at) {
+        if at == 0 { return false }
+        at = t.node(at).parent
+    }
+    true
+}
+
+const RECENT_SECS: i64 = 7 * 86_400
+
+/// Rebuildable trash in a finished scan: recognised by bloodlet_clean, not inside other trash, and
+/// not under a folder it protects.
+fn find_trash(t: bloodlet_scan.Tree, stop: std.sync.Atomic<bool>) -> Vec<Trash> needs { Host } {
+    let guard = (try bloodlet_clean.Guard.load()).ok()
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let out: Vec<Trash> = []
+    let taken: Set<u32> = Set.new()
+    // The scanned folder can itself be trash; `find_named` looks only inside it.
+    let ids: Vec<u32> = [0]
+    ids.append_copy(t.find_named(["target", "node_modules", "__pycache__", ".next", ".turbo"]))
+    for id in ids {
+        if stop.load(.Acquire) { break }
+        if is_inside(t, id, taken) { continue }
+        let path = t.path(id)
+        let .Some(kind) = bloodlet_clean.detect(path) else { continue }
+        if guard is .Some(g) && g.objection(path) is .Some(_) { continue }
+        taken.insert(id)
+        out.push(Trash {
+            project: std.path.file_name_in(.Windows, std.path.parent_in(.Windows, path) ?? "") ?? ""
+            kind: kind_text(kind.name())
+            size: t.node(id).alloc
+            files: t.node(id).files.to_u64()
+            modified: t.node(id).modified
+            found: true
+            recent: now - t.node(id).modified < RECENT_SECS
+            node: .Some(id)
+            path
+        })
+    }
+    out
+}
+
+/// Adds what agents logged inside `tree` to `found`; without a tree everything they logged, each measured on its own.
+/// Trash inside a logged folder is listed beside it, but the totals count it once.
+fn with_logged(move found: Vec<Trash>, tree: Option<view bloodlet_scan.Tree>, stop: std.sync.Atomic<bool>, out: std.sync.Channel<Event>) -> Vec<Trash>
+    needs { Host } {
+    let all = move found
+    let at: Map<u32, u64> = Map.new()
+    let taken: Set<u32> = Set.new()
+    for i in 0..all.len() {
+        if all[i].node is .Some(id) {
+            at.insert(id, i)
+            taken.insert(id)
+        }
+    }
+    for e in (try bloodlet_clean.list("", .None)).ok() ?? [] {
+        if stop.load(.Acquire) { break }
+        if e.status is .Cleaned | .Recycled | .Missing { continue }
+        let by = if e.by.is_empty() { "log" } else { e.by.clone() }
+        let node: Option<u32> = if tree is .Some(t) { t.find(e.path) } else { .None }
+        let t = Trash { path: e.path.clone(), project: e.project.clone(), kind: kind_text(e.kind), size: 0, modified: 0, logged_by: by.clone(), node }
+        if tree is .Some(tr) {
+            let .Some(id) = node else { continue }
+            if at.lookup(id) is .Some(i) {
+                all[i].logged_by = by
+                if !e.project.is_empty() { all[i].project = e.project.clone() }
+                continue
+            }
+            if is_inside(tr, id, taken) { continue }
+            t.size = tr.node(id).alloc
+            t.files = tr.node(id).files.to_u64()
+            t.modified = tr.node(id).modified
+        } else {
+            let .Ok(own) = try watched_scan(e.path, stop, out, false) else { continue }
+            t.found = bloodlet_clean.detect(e.path).is_some()
+            t.size = own.node(0).alloc
+            t.files = own.node(0).files.to_u64()
+            t.modified = own.node(0).modified
+        }
+        all.push(move t)
+    }
+    all
+}
+
+/// What the disk holds of `t` now, each hardlinked file counted once as deleting frees it once; the
+/// scan's numbers where it cannot be read.
+fn measure(t: Target, stop: std.sync.Atomic<bool>, out: std.sync.Channel<Event>) -> Target needs { Host } {
+    let now = t.clone()
+    if t.file.is_empty() {
+        if (try watched(stop, out, false, { p => try bloodlet_scan.unique_size(t.path, p) })).ok() is .Some(u) {
+            now.size = u.alloc
+            now.files = u.names
+        }
+    } else {
+        for f in (try bloodlet_scan.list_files(t.dir())).ok() ?? [] { if f.name == t.file { now.size = f.alloc } }
+    }
+    now
+}
+
+fn check(t: Target, hand: Option<bloodlet_clean.ByHand>, stop: std.sync.Atomic<bool>, out: std.sync.Channel<Event>) -> Check needs { Host } {
+    let by_hand = hand.is_some()
+    let refused: str = ""
+    try {
+        let wants: Vec<bloodlet_clean.Want> = [bloodlet_clean.Want { path: t.path.clone(), size: t.size }]
+        let plan = if hand is .Some(how) { bloodlet_clean.preview_by_hand(wants, how)? } else { bloodlet_clean.preview(wants)? }
+        // A repository never goes for good by hand, so offer the only thing that is left.
+        if plan.items[0].action is .Refused && plan.items[0].repo && hand is .Some(.Permanent) {
+            plan = bloodlet_clean.preview_by_hand(wants, .Recycle)?
+        }
+        let item = plan.items[0].clone()
+        let now = if item.action is .Refused { t.clone() } else { measure(t, stop, out) }
+        item.size = now.size
+        return Check { target: move now, was: t.size, plan: plan.id.clone(), item: move item, hand: by_hand }
+    } catch {
+        bloodlet_clean.Refused { why } => refused = why
+        std.sys.IoError { kind, .. } => refused = "bloodlet's own folder cannot be written ($kind)"
+    }
+    Check { target: t.clone(), was: t.size, plan: "", item: bloodlet_clean.Item { path: t.path.clone(), action: .Refused, reason: refused, size: t.size }, hand: by_hand }
+}
+
+/// Cleans here while the pool passes on how the drive's free space grows.
+fn watched_clean(c: Check, out: std.sync.Channel<Event>) -> bloodlet_clean.Outcome needs { Host } {
+    let path = c.item.path.clone()
+    // The drive: the item itself is gone before the clean ends.
+    let drive = if path.len() < 3 { path.clone() } else { path[0..3].clone() }
+    let before = bloodlet_clean.volume_free(drive)
+    let ended = std.sync.Atomic.new(false)
+    scope {
+        let watch = fork {
+            while !ended.load(.Acquire) {
+                post(out, .Freed { bytes: bloodlet_clean.volume_free(drive).saturating_sub(before) })
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+        }
+        let o = clean(c)
+        ended.store(true, .Release)
+        std.tasks.Task.join_ok(move watch)
+        o
+    }
+}
+
+fn clean(c: Check) -> bloodlet_clean.Outcome needs { bloodlet_clean.Host } {
+    let why: str = ""
+    try {
+        let done = if c.hand { bloodlet_clean.execute_by_hand(c.plan)? } else { bloodlet_clean.execute(c.plan)? }
+        return done[0].clone()
+    } catch {
+        bloodlet_clean.Refused { why: said } => why = said
+        std.sys.IoError { kind, .. } => why = "bloodlet's own folder cannot be used ($kind)"
+    }
+    bloodlet_clean.Outcome { path: c.item.path.clone(), action: c.item.action, status: .Failed, detail: why }
+}

@@ -1,0 +1,209 @@
+/// Every test has its own folder under BLOODLET_TEST_DIR, with bloodlet's home inside it.
+namespace bloodlet
+
+priv bundle Real = { std.sys.Host, std.os.Libc, bloodlet_clean.Shell, bloodlet_scan.Kernel32, std.tasks.PoolTasks }
+
+priv fn fixture() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let base = std.sys.Env.var_non_empty("BLOODLET_TEST_DIR") ?? ""
+    if base.is_empty() { std.r#test.fail_msg("set BLOODLET_TEST_DIR to an existing folder for the test files") }
+    std.r#test.TempDir.new_in(base, "cli-test")?
+}
+
+priv fn own_home(root: str) -> std.sys.EnvPatch fails { std.Malformed } {
+    std.sys.EnvPatch.new().set("BLOODLET_HOME", "$root\\home")?
+}
+
+priv fn put(dir: str, name: str, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write("$dir\\$name", Vec.filled<u8>(bytes, 'x'))?
+}
+
+priv fn rust(root: str, name: str, bytes: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$root\\$name", "Cargo.toml", 1)?
+    put("$root\\$name\\target", ".rustc_info.json", 2)?
+    put("$root\\$name\\target\\debug", "a.rlib", bytes)?
+    "$root\\$name\\target"
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
+
+test "bad arguments never reach the engine" {
+    provide { Real } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Overlay(own_home(t.path())?) } {
+            let calls: Vec<(str, str, str)> = [
+                ("log_trash", r#"{"path":"C:\\a","project":"a"}"#, "bad arguments"),
+                ("log_trash", r#"{"path":" ","project":"a","kind":"temp"}"#, "path must not be empty"),
+                ("list_trash", r#"{"status":"gone"}"#, "bad arguments"),
+                ("list_trash", r#"{"extra":1}"#, "bad arguments"),
+                ("scan_folder", r#"{"path":"C:\\a","limit":0}"#, "limit must be"),
+                ("scan_folder", r#"{"path":"C:\\a","limit":1001}"#, "limit must be"),
+                ("scan_folder", r#"{"path":"C:\\a","limit":-1}"#, "bad arguments"),
+                ("scan_folder", r#"{"path":"code"}"#, "path must be a full path"),
+                ("scan_folder", r#"{"path":"\\\\server\\share"}"#, "path must be a full path"),
+                ("find_trash", r#"{"root":5}"#, "bad arguments"),
+                ("find_trash", r#"{"root":".."}"#, "root must be a full path"),
+                ("preview_clean", "{}", "give at least one"),
+                ("preview_clean", r#"{"ids":[],"paths":[]}"#, "give at least one"),
+                ("preview_clean", r#"{"paths":[""]}"#, "a path must not be empty"),
+                ("clean", "{}", "bad arguments"),
+                ("clean", r#"{"plan_id":"1","force":true}"#, "bad arguments"),
+                ("clean", r#"{"plan_id":""}"#, "plan_id must not be empty"),
+                ("clean", r#"{"plan_id":"1"}"#, "not a plan id"),
+                ("forget_trash", r#"{"id":null}"#, "bad arguments"),
+                ("forget_trash", r#"{"id":"1"}"#, "no logged entry"),
+                ("nope", "{}", "unknown tool"),
+            ]
+            for (name, arguments, why) in calls {
+                let r = handle(name, arguments)
+                assert r.is_error()
+                let text = match r.content[0] {
+                    .Text(text) => text.clone()
+                    _ => ""
+                }
+                assert text.contains(why)
+            }
+        }
+    }
+}
+
+test "only clean is destructive, and only looking is read-only" {
+    let c = catalog()?
+    assert c.tools().len() == 7
+    let looking: Vec<str> = ["list_trash", "scan_folder", "find_trash"]
+    for t in c.tools() {
+        let .Some(a) = t.annotations else { assert false; return }
+        assert a.destructive_hint == .Some(t.name == "clean")
+        assert a.read_only_hint == .Some(looking.contains(t.name))
+        assert t.input_schema.as_str().contains("\"additionalProperties\":false")
+    }
+}
+
+test "a scan lists folders and files together, largest first" {
+    provide { Real } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = "${t.path()}\\s"
+        put("$r\\small", "a", 20_000)?
+        put("$r\\big\\deep", "a", 400_000)?
+        put(r, "middle.bin", 100_000)?
+        let s = scan_folder(r, 2)?
+        assert s.entries.len() == 2 && s.omitted == 1 && s.files == 3 && s.folders == 3
+        assert s.entries[0].path.ends_with("\\s\\big") && s.entries[0].folder
+        assert s.entries[1].path.ends_with("\\s\\middle.bin") && !s.entries[1].folder
+        assert s.size >= 520_000 && s.logical_bytes == 520_000
+        assert s.entries[0].logical_bytes == 400_000 && s.entries[1].logical_bytes == 100_000
+        assert (try scan_folder("$r\\nothing", 2)).is_err()
+    }
+}
+
+test "found trash leaves out near misses and trash inside trash" {
+    provide { Real } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let a = rust(r, "a", 50_000)?
+            let b = rust(r, "b", 500_000)?
+            put("$r\\js", "package.json", 2)?
+            put("$r\\js\\node_modules\\x", "package.json", 2)?
+            put("$r\\js\\node_modules\\x\\node_modules\\y", "i.js", 10)?
+            put("$r\\art\\target", "photo.jpg", 900_000)?
+            let link = std.sys.command("cmd.exe")
+            for a in ["/c", "mklink", "/H", "$b\\debug\\twin.rlib", "$b\\debug\\a.rlib"] { std.sys.arg(mut link, a) }
+            assert std.sys.Process.run_status(link)?.status is .Code(0)
+            // The folder asked about can itself be trash; it is no near miss when it is not.
+            assert find_trash(a, 5)?.items[0].path == a && find_trash("$r\\js", 5)?.not_trash == 0
+            let f = find_trash(r, 2)?
+            assert f.count == 3 && f.omitted == 1 && f.not_trash == 1 && f.items.len() == 2
+            assert f.items[0].path.ends_with("\\b\\target") && f.items[1].path.ends_with("\\a\\target")
+            assert f.items[0].size >= 500_000 && f.items[0].size < 900_000
+            assert there(a)
+        }
+    }
+}
+
+test "a plan takes recognised or logged folders only, once each, and works once" {
+    provide { Real } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let target = rust(r, "app", 50_000)?
+            put("$r\\stuff\\in", "x", 5_000)?
+            put("$r\\repo\\.git", "HEAD", 1)?
+            let e = log_trash(bloodlet_clean.Trash { path: target.clone(), project: "app" })?
+            assert e.action is .Delete && e.size >= 50_000 && e.kind == "rust_target"
+            for bad in ["$r\\repo", "$r\\later"] {
+                let logged: Option<LoggedFolder> = try log_trash(bloodlet_clean.Trash { path: bad.clone() })
+                assert logged is .None
+            }
+            assert list_trash("", .None, 9)?.items.len() == 1
+
+            // Nobody logged `stuff`, so it is not even offered for recycling.
+            let p = preview_clean([e.id.clone(), "nope"], [target.clone(), "$r\\stuff", "$r\\repo", "$r\\gone"])?
+            assert p.items.len() == 5
+            let deletes: u64 = 0
+            for i in p.items { if i.action is .Delete { deletes += 1 } else { assert i.action is .Refused && !i.reason.is_empty() } }
+            assert deletes == 1 && p.delete_size >= 50_000 && p.recycle_size == 0
+
+            // Logged, it is; what lies inside it goes with it. This plan is never carried out.
+            let s = log_trash(bloodlet_clean.Trash { path: "$r\\stuff" })?
+            let _ = log_trash(bloodlet_clean.Trash { path: "$r\\stuff\\in" })?
+            let q = preview_clean([s.id.clone()], ["$r\\stuff\\in"])?
+            assert q.items.len() == 1 && q.items[0].action is .Recycle && q.recycle_size > 0
+
+            let none = preview_clean([], ["$r\\repo"])?
+            assert none.plan_id.is_empty()
+
+            let done = clean(p.plan_id)?
+            assert done.cleaned == 1 && done.failed == 0 && done.results.len() == 1
+            assert !there(target) && there("$r\\stuff\\in\\x") && there("$r\\repo\\.git\\HEAD")
+            let again: Option<CleanReport> = try clean(p.plan_id)
+            assert again is .None
+
+            // Being on record as cleaned does not make an ordinary folder at the same path trash.
+            put(target, "photo.jpg", 9)?
+            for back in [preview_clean([], [target.clone()])?, preview_clean([e.id.clone()], [])?] {
+                assert back.plan_id.is_empty() && back.items[0].action is .Refused
+            }
+        }
+    }
+}
+
+test "sizes read like Explorer's" {
+    assert human(0) == "0 B" && human(1023) == "1023 B" && human(1536) == "1.5 KB"
+    assert human(1_073_741_824) == "1.0 GB" && human(1_649_267_441_664) == "1.5 TB"
+}
+
+test "agents can neither make nor carry out a plan by hand" {
+    provide { Real } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            put("$r\\mine", "a.txt", 1)?
+            let quoted = std.json.encode("$r\\mine")
+            // Nothing logged and nothing recognised: an agent gets no plan at all, whatever it asks for.
+            for extra in ["", r#","by_hand":true"#, r#","how":"permanent""#] {
+                let _ = handle("preview_clean", "{\"paths\":[$quoted]$extra}")
+            }
+            assert !there("$r\\home\\plans") || std.sys.Fs.list("$r\\home\\plans")?.is_empty()
+
+            for how in [bloodlet_clean.ByHand.Recycle, bloodlet_clean.ByHand.Permanent] {
+                let plan = bloodlet_clean.preview_by_hand([bloodlet_clean.Want { path: "$r\\mine" }], how)?
+                assert !(plan.items[0].action is .Refused)
+                let said = handle("clean", "{\"plan_id\":\"${plan.id}\"}")
+                assert said.is_error()
+                let text = match said.content[0] {
+                    .Text(text) => text.clone()
+                    _ => ""
+                }
+                assert text.contains("made by hand")
+                assert (try { let _ = clean(plan.id)?; "ran" } catch { bloodlet_clean.Refused { why } => why, std.sys.IoError { .. } => "io" }).contains("made by hand")
+                assert there("$r\\mine\\a.txt")
+            }
+        }
+    }
+}

@@ -1,0 +1,6 @@
+// Its own package because a `main` inside a dependency may not provide services.
+Package {
+    name: "bloodlet_scan_bench"
+    entry: "bloodlet_scan_bench.main"
+    deps: [Dep { name: "bloodlet_scan", source: .Path { path: ".." }, allow_ffi: true }]
+}

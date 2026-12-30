@@ -1,0 +1,180 @@
+/// The MCP server: the tools AI agents see, and the loop that answers them.
+namespace bloodlet
+
+priv const INSTRUCTIONS: str = "bloodlet finds and cleans build trash. Log every build or temp folder you create with log_trash. To free space: find_trash or list_trash, then preview_clean, read the plan, then clean with its plan id. Recognised build trash is deleted permanently; everything else goes to the Recycle Bin and frees no space until the bin is emptied."
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LogArgs { path: str, project: str, kind: str, note: str = "", agent: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ListArgs { project: str = "", status: Option<bloodlet_clean.Status> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScanArgs { path: str, limit: u64 = 50 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct FindArgs { root: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PreviewArgs { ids: Vec<str> = [], paths: Vec<str> = [] }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CleanArgs { plan_id: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ForgetArgs { id: str }
+
+priv fn tool(name: str, about: str, schema: str, read_only: bool, destructive: bool) -> mcp.Tool fails { mcp.Error } {
+    mcp.Tool.new(name.clone(), about.clone(), mcp.Schema.parse(schema)?).with_annotations(mcp.Tool.Annotations {
+        read_only_hint: .Some(read_only)
+        destructive_hint: .Some(destructive)
+        open_world_hint: .Some(false)
+    })
+}
+
+priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    mcp.Catalog.new(tools: [
+        tool(
+            "log_trash",
+            "Record a folder as trash so it can be cleaned later. Call this whenever you create or notice build output, a cache or a temp folder, such as a Rust target folder. The answer says what clean would do to it: delete permanently, or recycle. A folder clean would refuse, or that does not exist yet, is not logged and the error says why. Logging the same path again updates its entry. Deletes nothing.",
+            r#"{"type":"object","additionalProperties":false,"required":["path","project","kind"],"properties":{"path":{"type":"string","minLength":1,"description":"Full path of the folder on a local drive, like C:\\code\\app\\target"},"project":{"type":"string","minLength":1,"description":"Name of the project it belongs to"},"kind":{"type":"string","minLength":1,"description":"What it is: rust_target, node_modules, pycache, next, turbo, or your own word such as temp. A label only: it does not decide how the folder is cleaned"},"note":{"type":"string","description":"Anything the user should know about it"},"agent":{"type":"string","description":"Your name, so the user sees who logged it"}}}"#,
+            false,
+            false,
+        )?,
+        tool(
+            "list_trash",
+            "List the logged trash folders, newest first and 200 at most, with id, status, size on disk, hours since its log entry changed, and what clean would do. Call this to see what is waiting to be cleaned, or what was already cleaned. To find trash nobody logged, use find_trash.",
+            r#"{"type":"object","additionalProperties":false,"properties":{"project":{"type":"string","description":"Only this project"},"status":{"type":"string","enum":["logged","cleaned","recycled","missing","failed"],"description":"Only this status; logged means not cleaned yet"}}}"#,
+            true,
+            false,
+        )?,
+        tool(
+            "scan_folder",
+            "Measure what takes the space in a folder: its direct subfolders and files, largest first: size is bytes on disk, logical_bytes the length of the files. Counts every name of a hardlinked file, as Explorer does, so a folder can show more here than in the other tools. A whole drive can take a minute. Call this when the user asks where their disk space went. A big folder is not trash because it is big: use find_trash for that.",
+            r#"{"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"string","minLength":1,"description":"Full path of the folder to measure"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":50,"description":"How many entries to return"}}}"#,
+            true,
+            false,
+        )?,
+        tool(
+            "find_trash",
+            "Search a folder and everything below it for recognised build trash: Rust target, node_modules, Python caches, .next and .turbo. A Rust target folder counts only beside its Cargo.toml, so one that CARGO_TARGET_DIR put elsewhere is not found: log that one. A whole drive can take a minute. Call this before cleaning when the trash was not logged, for example on a whole code folder. Lists only what clean would delete, the 200 largest at most, with a count and total of all. Logs and deletes nothing.",
+            r#"{"type":"object","additionalProperties":false,"required":["root"],"properties":{"root":{"type":"string","minLength":1,"description":"Full path of the folder to search"}}}"#,
+            true,
+            false,
+        )?,
+        tool(
+            "preview_clean",
+            "The required first step of cleaning. Give log ids, paths of recognised build trash, or both; get back a plan id and, for each folder, its size and what clean would do: delete permanently (recognised build trash), recycle (any other logged folder goes to the Recycle Bin, which frees no space until the bin is emptied) or refused with the reason. A folder that is not recognised must be logged first. A folder inside another one in the plan is left out. Deletes nothing. Check the plan, and show it to the user unless they already approved these folders, before you call clean.",
+            r#"{"type":"object","additionalProperties":false,"minProperties":1,"properties":{"ids":{"type":"array","items":{"type":"string","minLength":1},"description":"Ids from list_trash"},"paths":{"type":"array","items":{"type":"string","minLength":1},"description":"Full folder paths from find_trash or list_trash"}}}"#,
+            false,
+            false,
+        )?,
+        tool(
+            "clean",
+            "Carry out a plan from preview_clean; there is no way to clean without one. Recognised build trash is deleted permanently and cannot be restored. Everything else goes to the Recycle Bin, and recycled folders free no space until the bin is emptied. Every folder is checked again and gets its own result; one that is in use is skipped. A plan works once: preview again to retry.",
+            r#"{"type":"object","additionalProperties":false,"required":["plan_id"],"properties":{"plan_id":{"type":"string","minLength":1,"description":"The plan id preview_clean returned"}}}"#,
+            false,
+            true,
+        )?,
+        tool(
+            "forget_trash",
+            "Take an entry off the trash log. Call this when a folder was logged by mistake or should be kept. The folder itself is not touched.",
+            r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","minLength":1,"description":"The id from list_trash"}}}"#,
+            false,
+            false,
+        )?,
+    ])?
+}
+
+priv fn required(name: str, value: str) fails { bloodlet_clean.Refused } {
+    if value.trim().is_empty() { fail refused("$name must not be empty") }
+}
+
+/// The server's own working folder means nothing to an agent, and a network path would make this PC
+/// log on to a server of the caller's choice.
+priv fn local_path(name: str, value: str) fails { bloodlet_clean.Refused } {
+    if !(std.path.parse_win_prefix(value).kind is .DriveAbs) { fail refused("$name must be a full path on a local drive, like C:\\code") }
+}
+
+/// Checks the arguments of one tool call and hands it to the engine.
+priv fn handle(name: str, arguments: str) -> mcp.Tool.Result needs { World } {
+    try {
+        match name {
+            "log_trash" => {
+                let a = std.json.decode<LogArgs>(arguments)?
+                required("path", a.path)?
+                required("project", a.project)?
+                required("kind", a.kind)?
+                mcp.Tool.Result.structured(log_trash(bloodlet_clean.Trash { path: a.path.clone(), project: a.project.clone(), kind: a.kind.clone(), note: a.note.clone(), by: a.agent.clone() })?)?
+            }
+            "list_trash" => {
+                let a = std.json.decode<ListArgs>(arguments)?
+                mcp.Tool.Result.structured(list_trash(a.project, a.status, MAX_ROWS)?)?
+            }
+            "scan_folder" => {
+                let a = std.json.decode<ScanArgs>(arguments)?
+                local_path("path", a.path)?
+                if a.limit < 1 || a.limit > 1000 { fail refused("limit must be from 1 to 1000") }
+                mcp.Tool.Result.structured(scan_folder(a.path, a.limit)?)?
+            }
+            "find_trash" => {
+                let a = std.json.decode<FindArgs>(arguments)?
+                local_path("root", a.root)?
+                mcp.Tool.Result.structured(find_trash(a.root, MAX_ROWS)?)?
+            }
+            "preview_clean" => {
+                let a = std.json.decode<PreviewArgs>(arguments)?
+                if a.ids.is_empty() && a.paths.is_empty() { fail refused("give at least one id or path") }
+                for id in a.ids { required("an id", id)? }
+                for path in a.paths { required("a path", path)? }
+                mcp.Tool.Result.structured(preview_clean(a.ids, a.paths)?)?
+            }
+            "clean" => {
+                let a = std.json.decode<CleanArgs>(arguments)?
+                required("plan_id", a.plan_id)?
+                mcp.Tool.Result.structured(clean(a.plan_id)?)?
+            }
+            "forget_trash" => {
+                let a = std.json.decode<ForgetArgs>(arguments)?
+                required("id", a.id)?
+                mcp.Tool.Result.text("forgotten: ${bloodlet_clean.forget(a.id)?.path}")
+            }
+            _ => fail refused("unknown tool: $name")
+        }
+    } catch {
+        bloodlet_clean.Refused { why } => mcp.Tool.Result.error(why)
+        std.sys.IoError { kind, path, .. } => mcp.Tool.Result.error("$path ($kind)")
+        mcp.Error { message, .. } => mcp.Tool.Result.error(message)
+        bad => mcp.Tool.Result.error("bad arguments: ${bad.format()}")
+    }
+}
+
+/// Answers MCP messages on stdin until it closes. Only protocol messages go to stdout.
+/// shortcut: one call at a time, so a long scan delays other requests and cannot be cancelled;
+/// run calls on a task when clients time out.
+priv fn serve() -> u8 needs { World, std.sys.Stdio } {
+    try {
+        let config = mcp.Session.Config { instructions: .Some(INSTRUCTIONS.clone()), ..mcp.Session.Config.new("bloodlet", "0.1.0") }
+        let session = mcp.Session.new(move config, catalog()?)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let _ = session.reply_tool(call.id, handle(call.name, call.arguments_raw))
+                }
+                _ => ()
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("bloodlet mcp: $message"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("bloodlet mcp: $message"); 1 }
+    }
+}

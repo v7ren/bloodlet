@@ -1,0 +1,415 @@
+/// Preview and execute deletions. Recognised trash is deleted for good; anything else may only go
+/// to the Recycle Bin, unless the person at the window says otherwise (`*_by_hand`); everything is checked again at the moment it is deleted.
+namespace bloodlet_clean
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Action {
+    @std.Json(rename_all: "snake_case") Delete
+    Recycle
+    Refused
+}
+
+/// A folder the caller wants gone, and the size it wants shown for it.
+pub struct Want {
+    pub path: str
+    pub size: u64 = 0
+}
+
+/// What the person at the window chose for something they right-clicked.
+@derive(Copy, Eq, Show)
+pub enum ByHand {
+    Recycle
+    Permanent
+}
+
+/// What will happen to one folder. `reason` says why it is refused; `kind` is "" for unrecognised.
+@derive(std.Json, Eq)
+pub struct Item {
+    pub path: str
+    pub action: Action
+    pub kind: str = ""
+    pub reason: str = ""
+    pub size: u64 = 0
+    pub dev: u64 = 0
+    pub low: u64 = 0
+    pub high: u64 = 0
+    /// Only in plans made by hand: a single file; a folder with a git repository in it.
+    pub is_file: bool = false
+    pub repo: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct Plan {
+    pub id: str
+    pub time: u64
+    pub items: Vec<Item>
+    /// Made by the person at the window. `execute`, which agents reach, refuses it.
+    pub by_hand: bool = false
+}
+
+/// What did happen. `freed_approx` is the change in the volume's free bytes, so other programs writing
+/// at the same time make it approximate; recycling frees nothing.
+@derive(std.Json, Eq)
+pub struct Outcome {
+    pub path: str
+    pub action: Action
+    pub status: Status
+    pub detail: str = ""
+    pub freed_approx: u64 = 0
+}
+
+/// How a deletion under way is named, beside where the folder was.
+priv const TEMP_PREFIX: str = ".bloodlet-"
+
+/// Ends work on one item, with the reason.
+@derive(Show)
+priv struct Stop {
+    why: str
+    status: Status = .Failed
+}
+
+priv fn plan_path(id: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Refused, std.sys.IoError } {
+    let dir = join(home()?, "plans")
+    std.sys.Fs.make_dir_all(dir)?
+    join(dir, "$id.json")
+}
+
+/// What cleaning would do to one folder right now. Reads only; preview is what makes a plan.
+pub fn judge(g: Guard, want: Want) -> Item needs { std.sys.Fs, std.os.Libc } {
+    try {
+        let f = folder_at(g, want.path, false)?
+        let kind = detect(f.real)
+        Item {
+            path: f.real.clone()
+            action: if kind is .Some(_) { .Delete } else { .Recycle }
+            kind: if kind is .Some(k) { k.name() } else { "" }
+            size: want.size
+            dev: f.id.dev
+            low: f.id.low
+            high: f.id.high
+        }
+    } catch {
+        NoFolder { why, .. } => Item { path: want.path.clone(), action: .Refused, reason: why, size: want.size }
+    }
+}
+
+/// shortcut: plans nobody executes stay in the home, about 300 bytes an item; expire them by `time` if they pile up.
+/// Says what `execute` would do to each folder, and saves that as a plan. Deletes nothing.
+pub fn preview(wants: Vec<Want>) -> Plan needs { Host } fails { Refused, std.sys.IoError } {
+    let g = Guard.load()?
+    let items: Vec<Item> = []
+    for w in wants { items.push(judge(g, w)) }
+    save(items, false)?
+}
+
+priv fn save(items: Vec<Item>, by_hand: bool) -> Plan needs { Host } fails { Refused, std.sys.IoError } {
+    let plan = Plan { id: fresh_id()?, time: now_ms(), items: items.clone(), by_hand }
+    std.sys.Fs.write_atomic(plan_path(plan.id)?, std.json.encode(plan))?
+    plan
+}
+
+/// Plans what the person at the window picked: any folder or file that is not protected. Deletes
+/// nothing. Only the window may call this: agents and the command line get `preview`.
+/// A folder with a git repository in it, bare ones included, can only be recycled.
+pub fn preview_by_hand(wants: Vec<Want>, how: ByHand) -> Plan needs { Host } fails { Refused, std.sys.IoError } {
+    let g = Guard.load()?
+    let items: Vec<Item> = []
+    for w in wants { items.push(judge_by_hand(g, w, how)) }
+    save(items, true)?
+}
+
+priv fn judge_by_hand(g: Guard, want: Want, how: ByHand) -> Item needs { Host } {
+    let i = Item { path: want.path.clone(), action: .Refused, size: want.size }
+    try {
+        let f = folder_at(g, want.path, true)?
+        i.path = f.real.clone()
+        i.dev = f.id.dev
+        i.low = f.id.low
+        i.high = f.id.high
+        i.is_file = f.is_file
+        if !f.repo && detect(f.real) is .Some(k) { i.kind = k.name() }
+        // Trash that is deleted for good follows its own rules.
+        if how is .Recycle || i.kind.is_empty() { i.repo = has_repo(f)? }
+        if how is .Permanent && i.repo {
+            i.reason = "contains a git repository, so it can only go to the Recycle Bin"
+        } else {
+            i.action = if how is .Permanent { .Delete } else { .Recycle }
+        }
+    } catch { NoFolder { why, .. } | Stop { why, .. } => i.reason = why }
+    i
+}
+
+priv fn has_repo(f: Folder) -> bool needs { Shell } fails { Stop } {
+    if f.repo || f.is_file { return f.repo }
+    let found = tree(f.real, f.id, FIND_REPOSITORY) catch {
+        Stop { why, .. } => fail Stop { why: "cannot be checked for git repositories: could not read $why" }
+    }
+    if found is .Another { fail Stop { why: "changed while it was checked" } }
+    found is .Repository
+}
+
+/// Carries out a plan from `preview_by_hand`, once. Only the window may call this.
+pub fn execute_by_hand(plan_id: str) -> Vec<Outcome> needs { Host } fails { Refused, std.sys.IoError } {
+    carry_out(plan_id, true)?
+}
+
+/// Reads a saved plan and uses it up: only one caller can ever get it. One of the other sort is
+/// refused and stays as it is.
+priv fn take_plan(id: str, by_hand: bool) -> Plan needs { std.sys.Fs, std.sys.Env } fails { Refused, std.sys.IoError } {
+    let ok = id.len() == 32
+    for i in 0..id.len() { ok = ok && std.text.is_ascii_hexdigit(id.byte(i)) }
+    if !ok { fail Refused { why: "not a plan id" } }
+    let path = plan_path(id)?
+    let used = "$path.used"
+    try {
+        let plan = std.json.decode_bytes<Plan>(std.sys.Fs.read(path)?)?
+        if plan.by_hand != by_hand {
+            fail Refused { why: if by_hand { "not a plan made by hand" } else { "this plan was made by hand: only the window can carry it out" } }
+        }
+        std.sys.Fs.rename(path, used)?
+        std.sys.Fs.remove(used)?
+        plan
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Refused { why: "no such plan, or it was already used: preview again" }
+        std.json.Bad { .. } => fail Refused { why: "the saved plan is damaged: preview again" }
+        e => fail e
+    }
+}
+
+/// Holds off every other bloodlet that wants to delete, until released or this process ends.
+priv fn clean_lock() -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Env } fails { Refused, std.sys.IoError } {
+    let .Some(lock) = std.sys.Fs.try_lock_path(join(home()?, "clean"))? else {
+        fail Refused { why: "another clean is running: try again when it is done" }
+    }
+    lock
+}
+
+/// Carries out the saved plan `plan_id`, once. Each item gets its own outcome, in order.
+pub fn execute(plan_id: str) -> Vec<Outcome> needs { Host } fails { Refused, std.sys.IoError } {
+    carry_out(plan_id, false)?
+}
+
+priv fn carry_out(plan_id: str, by_hand: bool) -> Vec<Outcome> needs { Host } fails { Refused, std.sys.IoError } {
+    let lock = clean_lock()?
+    defer std.sys.Fs.Lock.release(move lock)
+    let g = Guard.load()?
+    let plan = take_plan(plan_id, by_hand)?
+    let out: Vec<Outcome> = []
+    for item in plan.items { out.push(run(g, item, by_hand)) }
+    out
+}
+
+priv fn run(g: Guard, item: Item, by_hand: bool) -> Outcome needs { Host } {
+    let dir = dir_of(item.path) ?? item.path.clone()
+    let before = volume_free(dir)
+    let o = try {
+        match item.action {
+            .Refused => fail Stop { why: "refused: ${item.reason}" }
+            .Delete if item.is_file => {
+                let f = recheck(g, item, by_hand)?
+                let gone = tree(f.real, f.id, ERASE) catch { Stop { why, .. } => fail Stop { why: "not deleted: $why" } }
+                if gone is .Another { fail Stop { why: "refused: it is another file than the one previewed" } }
+                Outcome { path: item.path.clone(), action: item.action, status: .Cleaned }
+            }
+            .Delete => {
+                let temp = stage(g, item, by_hand)?
+                finish(g, temp, std.sys.FileId { dev: item.dev, low: item.low, high: item.high })?
+                Outcome { path: item.path.clone(), action: item.action, status: .Cleaned }
+            }
+            .Recycle => {
+                recycle(g, item, by_hand)?
+                Outcome { path: item.path.clone(), action: item.action, status: .Recycled }
+            }
+        }
+    } catch {
+        Stop { why, status } => Outcome { path: item.path.clone(), action: item.action, status, detail: why }
+    }
+    // Even a deletion that stopped half way freed something.
+    if item.action is .Delete {
+        let after = volume_free(dir)
+        if before > 0 && after > before { o.freed_approx = after - before }
+    }
+    keep(mut o, item.action is .Delete && !item.is_file && o.status is .Cleaned)
+    o
+}
+
+/// Logs an outcome. The folder is already gone or not, so a log that fails must not hide that.
+/// `closed`: the folder that was renamed for it is dealt with too.
+priv fn keep(mut o: Outcome, closed: bool) needs { Host } {
+    let saved = try {
+        let _ = record(o.path, o.status, o.detail, o.freed_approx, closed)?
+        true
+    } catch { Refused | std.sys.IoError { .. } => false }
+    if !saved {
+        o.detail.push(if o.detail.is_empty() { "not written to the log" } else { "; not written to the log" })
+    }
+}
+
+/// The folder of a plan item, if it is still the one that was previewed.
+priv fn recheck(g: Guard, item: Item, by_hand: bool) -> Folder needs { std.sys.Fs, std.os.Libc, Shell } fails { Stop } {
+    let f = folder_at(g, item.path, by_hand) catch {
+        NoFolder { why, missing } => fail Stop {
+            why: if missing { "already gone" } else { "refused: $why" }
+            status: if missing { .Missing } else { .Failed }
+        }
+    }
+    if key(f.real) != key(item.path) || f.is_file != item.is_file || f.id != (std.sys.FileId { dev: item.dev, low: item.low, high: item.high }) {
+        fail Stop { why: "refused: it is another folder than the one previewed" }
+    }
+    if by_hand && (f.repo || item.action is .Recycle || item.kind.is_empty()) && has_repo(f)? && !(item.repo && item.action is .Recycle) {
+        fail Stop { why: "refused: it now contains a git repository" }
+    }
+    f
+}
+
+/// First half of a permanent delete: renames the folder beside itself, which Windows refuses while
+/// anything in it is open, looks again for what must stop it now that nobody finds it by its old
+/// name, and records that beforehand so that `recover` can finish.
+priv fn stage(g: Guard, item: Item, by_hand: bool) -> str needs { Host } fails { Stop } {
+    let f = recheck(g, item, by_hand)?
+    let kind = if detect(f.real) is .Some(k) { k.name() } else { "" }
+    if item.kind.is_empty() && !by_hand { fail Stop { why: "refused: not recognised as build trash" } }
+    if !item.kind.is_empty() && kind != item.kind { fail Stop { why: "refused: no longer looks like ${item.kind}" } }
+    let temp = try {
+        let old = entry_for(f.real)?
+        // Its record holds one unfinished deletion; do not lose track of an earlier one.
+        if !old.temp.is_empty() && entry_kind(old.temp)? is .Some(_) {
+            if for_window(old) && !by_hand { fail Stop { why: "it was ordered by hand, so only the window can finish it" } }
+            finish_old(g, old)?
+        }
+        let temp = join(dir_of(f.real)?, "$TEMP_PREFIX${fresh_id()?}")
+        record_temp(f.real, temp, f.id, item.kind)?
+        temp
+    } catch {
+        Stop { why, .. } => fail Stop { why: "an earlier deletion is unfinished: $why" }
+        _ => fail Stop { why: "could not write the log, so nothing was deleted" }
+    }
+    let moved = false
+    try {
+        rename(f.real, f.id, leaf_of(temp) ?? "")?
+        moved = true
+        probe(temp, f.id, item.kind.is_empty())?
+    } catch {
+        Stop { why, .. } => {
+            if moved {
+                rename(temp, f.id, leaf_of(f.real) ?? "") catch {
+                    Stop { why: stuck, .. } => fail Stop { why: "$why; it is now named $temp and could not be named back: $stuck" }
+                }
+            }
+            // Should this fail, `recover` sees that the folder has its old name.
+            let _ = try { record_temp(f.real, "", f.id, item.kind)?; true } catch { Refused | std.sys.IoError { .. } => false }
+            fail Stop { why }
+        }
+    }
+    temp
+}
+
+/// Stops when a program in the renamed folder is running, or with `repo` when a repository is in it.
+priv fn probe(temp: str, id: std.sys.FileId, repo: bool) needs { Shell } fails { Stop } {
+    let found = tree(temp, id, if repo { FIND_RUNNING | FIND_REPOSITORY } else { FIND_RUNNING }) catch {
+        Stop { why, .. } => fail Stop { why: "cannot be checked before deleting: could not read $why" }
+    }
+    match found {
+        .Done => {}
+        .Repository => fail Stop { why: "refused: it now contains a git repository" }
+        .Running(at) => fail Stop { why: "in use: $at is running" }
+        .Another => fail Stop { why: "it is not the folder that was renamed" }
+    }
+}
+
+/// Second half: deletes a renamed folder, if it is still the very folder that was renamed.
+priv fn finish(g: Guard, temp: str, id: std.sys.FileId) needs { std.sys.Fs, std.os.Libc, Shell } fails { Stop } {
+    let f = folder_at(g, temp, false) catch {
+        NoFolder { why, .. } => fail Stop { why: "left at $temp: $why" }
+    }
+    let changed = "left at $temp: it is not the folder that was renamed"
+    if f.id != id || !(leaf_of(f.real) ?? "").starts_with(TEMP_PREFIX) { fail Stop { why: changed } }
+    let done = tree(f.real, id, ERASE) catch {
+        Stop { why, .. } => fail Stop { why: "partly deleted, the rest is at $temp: could not delete $why" }
+    }
+    if done is .Another { fail Stop { why: changed } }
+}
+
+/// `finish` for a deletion that stopped earlier: a repository may have been put in it since.
+priv fn finish_old(g: Guard, e: Entry) needs { std.sys.Fs, std.os.Libc, Shell } fails { Stop } {
+    let id = std.sys.FileId { dev: e.dev, low: e.low, high: e.high }
+    // `finish` says why when it is a link or not there, before anything walks it.
+    let _ = folder_at(g, e.temp, for_window(e)) catch { NoFolder { why, .. } => fail Stop { why: "left at ${e.temp}: $why" } }
+    probe(e.temp, id, for_window(e)) catch { Stop { why, .. } => fail Stop { why: "left at ${e.temp}: $why" } }
+    finish(g, e.temp, id)?
+}
+
+/// Finishes permanent deletions that were interrupted, where the renamed folder still is the one
+/// recorded. Leaves those of `execute_by_hand` alone, except of recognised trash.
+pub fn recover() -> Vec<Outcome> needs { Host } fails { Refused, std.sys.IoError } { finish_all(false)? }
+
+/// Finishes the deletions `recover` leaves alone. Only the window may call this.
+pub fn recover_by_hand() -> Vec<Outcome> needs { Host } fails { Refused, std.sys.IoError } { finish_all(true)? }
+
+priv fn finish_all(by_hand: bool) -> Vec<Outcome> needs { Host } fails { Refused, std.sys.IoError } {
+    let lock = clean_lock()?
+    defer std.sys.Fs.Lock.release(move lock)
+    let g = Guard.load()?
+    let out: Vec<Outcome> = []
+    for e in latest(read_events()?) {
+        if e.temp.is_empty() || for_window(e) != by_hand { continue }
+        let id = std.sys.FileId { dev: e.dev, low: e.low, high: e.high }
+        let dir = dir_of(e.path) ?? e.path.clone()
+        let before = volume_free(dir)
+        let o = Outcome { path: e.path.clone(), action: .Delete, status: .Cleaned, detail: "finished an interrupted deletion" }
+        let moved = (try entry_kind(e.temp)).ok()
+        if moved is .Some(.None) && (try entry_kind(dir)).ok() is .Some(.Some(_)) {
+            if (try std.sys.Fs.lstat(e.path)).ok() is .Some(st) && st.file_id() is .Some(now) && now == id {
+                // Stopped before the rename: nothing happened to it. Not saved means asking again.
+                let _ = try { record_temp(e.path, "", id, e.kind)?; true } catch { Refused | std.sys.IoError { .. } => false }
+                continue
+            }
+            o.status = .Missing
+            o.detail = "the unfinished folder is no longer at ${e.temp}; nothing was deleted now"
+        } else {
+            // A drive that is not there ends here too, and stays open.
+            finish_old(g, e) catch {
+                Stop { why, .. } => {
+                    o.status = .Failed
+                    o.detail = why
+                }
+            }
+        }
+        let after = volume_free(dir)
+        if before > 0 && after > before { o.freed_approx = after - before }
+        keep(mut o, !(o.status is .Failed))
+        out.push(o)
+    }
+    out
+}
+
+priv fn recycle(g: Guard, item: Item, by_hand: bool) needs { std.sys.Fs, std.os.Libc, Shell } fails { Stop } {
+    // Reads the whole folder, so before the checks and not between them and the shell.
+    let room = Shell.bin_room(std.sys.utf8_to_utf16_nul(item.path))
+    let f = recheck(g, item, by_hand)?
+    let hr: u32 = 0
+    // shortcut: the shell takes a path, not a handle. The C side checks once more just before the move
+    // and once after it, so a swap between those two is reported but not prevented.
+    let code = if room != 0 { room } else {
+        Shell.recycle(std.sys.utf8_to_utf16_nul(f.real), f.id.dev, f.id.low, f.id.high, mut hr)
+    }
+    let why = match code {
+        0 => {
+            if (try entry_kind(f.real)).ok() is .Some(.None) { return }
+            "Windows said it was recycled, but it is still there"
+        }
+        2 => "not recycled: it does not fit in this drive's Recycle Bin; empty the bin or make it bigger"
+        3 => "not recycled: Windows would delete it for good, because the Recycle Bin is off or paths inside are too long"
+        4 => "not recycled: cannot tell whether this drive has a Recycle Bin"
+        5 => "not recycled: part of it cannot be read"
+        6 => "not recycled: its path is too long for the Recycle Bin"
+        7 => "refused: it is another folder than the one previewed"
+        8 => "something else took its place at the last moment and is in the Recycle Bin now: restore it from there"
+        _ => {
+            let hex = std.bytes.Bytes.new()
+            hex.push_hex(hr.to_u64(), 8, .Lower)
+            "not recycled: Windows refused (0x${hex.to_str() ?? ""}); a program may have something open in it"
+        }
+    }
+    fail Stop { why }
+}

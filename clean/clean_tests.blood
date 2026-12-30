@@ -1,0 +1,964 @@
+/// Everything here happens inside one fresh folder under BLOODLET_TEST_DIR,
+/// and every link points at another fixture in it.
+namespace bloodlet_clean
+
+priv bundle World = { std.sys.Host, std.os.Libc, Shell }
+
+priv fn fixture() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let base = std.sys.Env.var_non_empty("BLOODLET_TEST_DIR") ?? ""
+    if base.is_empty() { std.r#test.fail_msg("set BLOODLET_TEST_DIR to an existing folder for the test files") }
+    std.r#test.TempDir.new_in(base, "clean-test")?
+}
+
+/// A home of the test's own.
+priv fn own_home(root: str) -> std.sys.EnvPatch fails { std.Malformed } {
+    std.sys.EnvPatch.new().set("BLOODLET_HOME", join(root, "home"))?
+}
+
+/// Writes `text` to `root/rel`, making its folders, and returns the path.
+priv fn put(root: str, rel: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let path = join(root, rel).replace("/", "\\")
+    std.sys.Fs.make_dir_all(dir_of(path)?)?
+    std.sys.write_text(path, text)?
+    path
+}
+
+/// A Rust project `name` with a built target; returns the target.
+priv fn rust(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let _ = put(root, "$name/Cargo.toml", "[package]")?
+    let _ = put(root, "$name/target/.rustc_info.json", "{}")?
+    let _ = put(root, "$name/target/debug/deps/a.rlib", "aaaa")?
+    join(root, "$name\\target")
+}
+
+priv fn cmd(args: [str]) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("cmd.exe")
+    std.sys.arg(mut c, "/c")
+    for a in args { std.sys.arg(mut c, a) }
+    std.sys.Process.run_status(c)?.status is .Code(0)
+}
+
+priv fn junction(link: str, target: str) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    assert_ok(cmd(["mklink", "/J", link.clone(), target.clone()])?)
+}
+
+priv fn assert_ok(ok: bool) needs { std.test.Asserts } { if !ok { std.r#test.fail_msg("setup command failed") } }
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try entry_kind(path)).ok() is .Some(.Some(_)) }
+
+priv fn one(path: str) -> Item needs { Host } fails { Refused, std.sys.IoError } {
+    preview([Want { path: path.clone(), size: 7 }])?.items[0].clone()
+}
+
+priv fn go(path: str) -> Outcome needs { Host } fails { Refused, std.sys.IoError } {
+    let plan = preview([Want { path: path.clone() }])?
+    execute(plan.id)?[0].clone()
+}
+
+/// A process that holds `file` open with no sharing until it is closed.
+priv fn hold(file: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("powershell.exe")
+    std.sys.arg(mut c, "-NoProfile")
+    std.sys.arg(mut c, "-Command")
+    std.sys.arg(mut c, "$$f=[IO.File]::Open('$file','Open','Read','None');[Console]::Out.WriteLine('ready');[void][Console]::In.ReadLine();$$f.Close()")
+    let child = std.sys.spawn_io(c, .piped())?
+    errdefer std.sys.IoChild.abort(move child)
+    let said = std.bytes.Bytes.new()
+    let _ = child.read_stdout_some(mut said)?
+    child
+}
+
+test "each kind is recognised, each near miss is not" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        assert detect(rust(r, "a")?) is .Some(.RustTarget)
+        let _ = put(r, "tag/Cargo.toml", "")?
+        let tag = put(r, "tag/target/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n")?
+        assert detect(dir_of(tag)?) is .Some(.RustTarget)
+        let _ = put(r, "js/package.json", "{}")?
+        for (name, kind) in [("node_modules", Kind.NodeModules), (".next", Kind.Next), (".turbo", Kind.Turbo)] {
+            let _ = put(r, "js/$name/x", "")?
+            assert detect("$r\\js\\$name") is .Some(k) && k == kind
+        }
+        let _ = put(r, "py/__pycache__/a.cpython-312.pyc", "")?
+        assert detect("$r\\py\\__pycache__") is .Some(.PyCache)
+
+        // No Cargo.toml beside it; Cargo.toml but nothing cargo wrote; another tool's tag.
+        let _ = put(r, "n1/target/.rustc_info.json", "{}")?
+        assert detect("$r\\n1\\target") is .None
+        let _ = put(r, "n2/Cargo.toml", "")?
+        let _ = put(r, "n2/target/data.txt", "")?
+        assert detect("$r\\n2\\target") is .None
+        let _ = put(r, "n2/target/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n# by restic")?
+        assert detect("$r\\n2\\target") is .None
+        // The evidence must be a file.
+        let _ = put(r, "n3/Cargo.toml/x", "")?
+        let _ = put(r, "n3/target/.rustc_info.json", "{}")?
+        assert detect("$r\\n3\\target") is .None
+        for name in ["node_modules", ".next", ".turbo"] {
+            let _ = put(r, "n4/$name/x", "")?
+            assert detect("$r\\n4\\$name") is .None
+        }
+        // A desktop app's own packages, and packages inside packages.
+        for at in ["app/resources/app", "js/node_modules/npm"] {
+            let _ = put(r, "$at/package.json", "{}")?
+            for name in ["node_modules", ".next", ".turbo"] {
+                let _ = put(r, "$at/$name/x", "")?
+                assert detect("$r/$at/$name") is .None
+            }
+        }
+        let _ = put(r, "n5/__pycache__/a.pyc", "")?
+        let _ = put(r, "n5/__pycache__/notes.txt", "")?
+        assert detect("$r\\n5\\__pycache__") is .None
+        std.sys.Fs.make_dir_all("$r\\n6\\__pycache__")?
+        assert detect("$r\\n6\\__pycache__") is .None
+        for name in ["build", "dist", "out", "bin", "obj", "vendor", "venv"] {
+            let _ = put(r, "js/$name/x", "")?
+            assert detect("$r\\js\\$name") is .None
+        }
+        // A file of the right name.
+        let _ = put(r, "n7/Cargo.toml", "")?
+        assert detect(put(r, "n7/target", "")?) is .None
+    }
+}
+
+test "the guard's rules" {
+    let g = Guard {
+        inside: ["c:\\windows", "c:\\program files", "d:\\me\\.bloodlet"]
+        users: "c:\\users"
+        top: ["c:\\users", "c:\\users\\me", "c:\\users\\me\\appdata", "c:\\users\\me\\appdata\\local", "d:\\docs\\documents"]
+    }
+    for bad in [
+        "C:\\", "C:", "target", "\\target", "C:target", "\\\\srv\\share\\target", "\\\\?\\C:\\code\\target",
+        "\\\\.\\C:\\code\\target", "C:\\Windows", "c:/WINDOWS/Temp/x", "C:\\Program Files\\App\\node_modules",
+        "C:\\Users", "C:\\USERS\\Me", "C:\\Users\\Other", "C:\\Users\\Default", "C:\\Users\\me\\AppData", "C:\\Users\\me\\AppData\\Local", "D:\\docs",
+        "D:\\Docs\\Documents", "D:\\me", "D:\\me\\.bloodlet\\plans", "C:\\code\\app\\.git", "C:\\code\\app\\.GIT\\objects",
+        "C:\\x\\..\\Windows\\System32", "C:\\x\\.cargo", "C:\\x\\.rustup", "D:\\$$RECYCLE.BIN\\a",
+        "D:\\System Volume Information\\a",
+    ] { assert dbg_if_none(g.objection(bad), bad) }
+    for good in ["C:\\Users\\other\\code\\target", "C:\\Windows2\\target", "C:\\Users\\me\\code\\target", "C:\\Users\\me\\AppData\\Local\\Temp\\x",
+        "D:\\docs\\documents\\app\\target", "C:\\code\\.github", "C:\\x\\.cargo\\registry\\src"] {
+        assert g.objection(good) is .None
+    }
+}
+
+test "node_modules of installed programs are refused, those of projects are not" {
+    let g = Guard { inside: [], top: [], profile: "c:\\users\\me" }
+    for bad in ["C:\\Users\\Me\\.vscode\\extensions\\x-1.0\\node_modules", "C:\\Users\\me\\.cursor\\x\\node_modules\\y",
+        "C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules", "C:\\Users\\me\\AppData\\Local\\App\\resources\\app\\.next"] {
+        assert dbg_if_none(g.objection(bad), bad)
+    }
+    for good in ["C:\\Users\\me\\code\\app\\node_modules", "C:\\Users\\me\\AppData\\Local\\Temp\\app\\node_modules",
+        "C:\\Users\\me\\.codex\\worktrees\\app\\target", "C:\\Users\\meg\\.x\\node_modules", "D:\\.x\\node_modules"] {
+        assert g.objection(good) is .None
+    }
+}
+
+priv fn dbg_if_none(o: Option<str>, path: str) -> bool {
+    if o is .None { let _ = dbg(path.clone()) }
+    o.is_some()
+}
+
+test "this PC's folders are protected" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Overlay(own_home(t.path())?) } {
+            // Only asks the guard about these paths as text; nothing is planned.
+            let g = Guard.load()?
+            let profile = std.sys.Env.var("USERPROFILE") ?? ""
+            for bad in ["C:\\Windows\\System32", "C:\\Program Files", "C:\\Program Files (x86)\\x", "C:\\ProgramData", "C:\\Users", "C:\\Users\\Default",
+                profile, "$profile\\AppData", "$profile\\AppData\\Local", "$profile\\AppData\\Roaming", "$profile\\AppData\\LocalLow",
+                "$profile\\Downloads", "$profile\\.cargo", "$profile\\.rustup", home()?] {
+                assert dbg_if_none(g.objection(bad), bad)
+            }
+            // The step that undoes 8.3 names, on one every Windows with them has.
+            if (try std.os.physical_path("C:\\PROGRA~1\\Common Files")).ok() is .Some(real) {
+                std.sys.Stdio.eprintln("8.3 name resolved to $real")
+                assert (g.objection(real) ?? "").contains("protected")
+            } else {
+                std.sys.Stdio.eprintln("no C:\\PROGRA~1, NOT TESTED")
+            }
+        }
+    }
+}
+
+test "tricks with the path do not get past the guard" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = std.os.physical_path(t.path())?
+        let safe = "$r\\Protected Folder"
+        let _ = put(r, "Protected Folder/target/.rustc_info.json", "{}")?
+        let _ = put(r, "Protected Folder/Cargo.toml", "")?
+        let _ = put(r, "free/x", "")?
+        junction("$r\\jump", safe)?
+        let g = Guard { inside: [key(safe)], top: [] }
+        let bad = [
+            safe, "$safe\\target", "$r\\PROTECTED folder\\TARGET", "$r\\free\\..\\Protected Folder\\target",
+            "$r/free/../protected folder/target/", "$safe.\\target", "$safe \\target", "$safe\\target.", "$safe\\target ",
+            "$safe\\target::$$INDEX_ALLOCATION", "$r\\jump", "$r\\jump\\target", "\\\\?\\$safe\\target",
+            "\\\\localhost\\c$$\\x", r.clone(),
+        ]
+        for p in bad { assert dbg_if_none(why_not(g, p), p) }
+        assert why_not(g, "$r\\free") is .None
+        assert why_not(g, "$r\\free\\x") is .Some("not a folder")
+    }
+}
+
+priv fn why_not(g: Guard, p: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let i = judge(g, Want { path: p.clone() })
+    if i.action is .Refused { .Some(i.reason) } else { .None }
+}
+
+/// The 8.3 name Windows gave `path`, or "" when the drive makes none.
+priv fn short_name(path: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("powershell.exe")
+    for a in ["-NoProfile", "-Command", "(New-Object -ComObject Scripting.FileSystemObject).GetFolder('$path').ShortPath"] { std.sys.arg(mut c, a) }
+    let got = std.sys.Process.run_status(c)?.stdout.trim()
+    if got.contains("~") { got } else { "" }
+}
+
+test "an 8.3 name does not get past the guard" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = std.os.physical_path(t.path())?
+        let safe = "$r\\Protected Folder"
+        let _ = put(r, "Protected Folder/x", "")?
+        let short = short_name(safe)?
+        std.sys.Stdio.eprintln("8.3 name: ${if short.is_empty() { "none on this drive, NOT TESTED" } else { short }}")
+        if !short.is_empty() {
+            assert there(short)
+            assert why_not(Guard { inside: [key(safe)], top: [] }, short).is_some()
+        }
+    }
+}
+
+test "a folder link is refused, git folders too" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let _ = put(r, "real/x", "")?
+            if cmd(["mklink", "/D", "$r\\sym", "$r\\real"])? {
+                std.sys.Stdio.eprintln("symlink made and refused")
+                assert one("$r\\sym")?.reason.contains("link")
+            } else {
+                std.sys.Stdio.eprintln("symlink needs a privilege here, NOT TESTED")
+            }
+            let _ = put(r, "repo/.git/HEAD", "")?
+            assert one("$r\\repo")?.reason == "a git repository"
+            assert one("$r\\repo\\.git")?.reason.contains("git")
+            // A worktree's .git is a file.
+            let _ = put(r, "tree/.git", "gitdir: x")?
+            assert one("$r\\tree")?.reason == "a git repository"
+            assert one("$r\\home")?.action is .Refused
+            assert one("$r\\nothing")?.reason == "does not exist"
+        }
+    }
+}
+
+test "trash goes for good, without following a junction, read-only and long paths included" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let target = rust(r, "app")?
+            let precious = put(r, "precious/keep.txt", "keep me")?
+            junction("$target\\debug\\link", "$r\\precious")?
+            let ro = put(r, "app/target/ro.txt", "x")?
+            assert_ok(cmd(["attrib", "+R", ro.clone()])?)
+            assert_ok(cmd(["attrib", "+R", "$target\\debug"])?)
+            assert_ok(cmd(["mklink", "/H", "$target\\hard.txt", ro])?)
+            let deep = "app/target"
+            for _ in 0..12 { deep.push("/a-rather-long-folder-name-to-pass-the-limit") }
+            let far = put(r, "$deep/x.txt", "x")?
+            assert far.len() > 500 && there(far)
+
+            let plan = preview([Want { path: target.clone(), size: 99 }])?
+            assert plan.items[0].action is .Delete && plan.items[0].kind == "rust_target" && plan.items[0].size == 99
+            assert there(target)
+            let out = execute(plan.id)?
+            assert out[0].detail == ""
+            assert out[0].status is .Cleaned
+            assert !there(target)
+            assert std.sys.Fs.read_text(precious)? == "keep me"
+            // Nothing renamed is left behind.
+            assert std.sys.Fs.list("$r\\app")?.len() == 1
+            let logged = list("", .Some(.Cleaned))?
+            assert logged.len() == 1 && logged[0].kind == "rust_target" && logged[0].temp == ""
+
+            // The plan is used up, and made-up ids are not paths.
+            let again = try { let _ = execute(plan.id)?; "ran" } catch { Refused { why } => why, std.sys.IoError { .. } => "io" }
+            assert again.contains("already used")
+            let odd = try { let _ = execute("..\\..\\x")?; "ran" } catch { Refused { why } => why, std.sys.IoError { .. } => "io" }
+            assert odd == "not a plan id"
+        }
+    }
+}
+
+test "an open file means in use and untouched; other items still go" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let busy = rust(r, "busy")?
+            let idle = rust(r, "idle")?
+            let loose = dir_of(put(r, "loose/a.txt", "a")?)?
+            let _ = put(r, "loose/b.txt", "b")?
+            let plan = preview([Want { path: busy.clone() }, Want { path: loose.clone() }, Want { path: idle.clone() }])?
+            let h1 = hold("$busy\\debug\\deps\\a.rlib")?
+            defer std.sys.IoChild.abort(move h1)
+            let h2 = hold("$loose\\b.txt")?
+            defer std.sys.IoChild.abort(move h2)
+            let out = execute(plan.id)?
+            assert out[0].status is .Failed && out[0].detail.starts_with("in use")
+            assert there("$busy\\.rustc_info.json") && there("$busy\\debug\\deps\\a.rlib")
+            assert out[1].action is .Recycle && out[1].status is .Failed
+            assert there("$loose\\a.txt") && there("$loose\\b.txt")
+            assert out[2].status is .Cleaned && !there(idle)
+        }
+    }
+}
+
+test "a file shared for deletion also counts as in use" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let busy = rust(r, "busy")?
+            // Blood opens files with every kind of sharing.
+            let fd = std.sys.Fs.open("$busy\\debug\\deps\\a.rlib", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let o = go(busy)?
+            assert o.detail.starts_with("in use")
+            assert there("$busy\\debug\\deps\\a.rlib")
+        }
+    }
+}
+
+test "changes after the preview are caught" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let gone = rust(r, "gone")?
+            let swapped = rust(r, "swapped")?
+            let unproven = rust(r, "unproven")?
+            let linked = rust(r, "linked")?
+            let plan = preview([
+                Want { path: gone.clone() }, Want { path: swapped.clone() }, Want { path: unproven.clone() }, Want { path: linked.clone() },
+            ])?
+            std.sys.Fs.remove_tree(gone)?
+            std.sys.Fs.rename(swapped, "$swapped-old")?
+            let _ = rust(r, "swapped")?
+            std.sys.Fs.remove("$r\\unproven\\Cargo.toml")?
+            std.sys.Fs.rename(linked, "$linked-old")?
+            junction(linked, "$linked-old")?
+            let out = execute(plan.id)?
+            assert out[0].status is .Missing
+            assert out[1].detail.contains("another folder") && there("$swapped\\debug")
+            assert out[2].detail.contains("no longer looks like") && there("$unproven\\debug")
+            assert out[3].detail.contains("link") && there("$linked-old\\debug")
+        }
+    }
+}
+
+test "an interrupted deletion is found and finished, unless the folder changed" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let g = Guard.load()?
+            // Died after the rename.
+            let a = stage(g, one(rust(r, "a")?)?, false)?
+            // The renamed folder was replaced by something else.
+            let b = stage(g, one(rust(r, "b")?)?, false)?
+            std.sys.Fs.rename(b, "$b-moved")?
+            let precious = put(b, "keep.txt", "keep")?
+            // Died before the rename.
+            let c = one(rust(r, "c")?)?
+            record_temp(c.path, "$r\\c\\.bloodlet-x", std.sys.FileId { dev: c.dev, low: c.low, high: c.high }, c.kind)?
+            // Died after deleting, before saying so; or somebody moved it. Nobody can tell which.
+            let d = stage(g, one(rust(r, "d")?)?, false)?
+            std.sys.Fs.remove_tree(d)?
+            // Its drive or parent folder is not there now: unknown, so not called done.
+            let e = stage(g, one(rust(r, "e")?)?, false)?
+            std.sys.Fs.rename("$r\\e", "$r\\e-away")?
+
+            // Logging it again meanwhile does not lose the leftover.
+            let _ = log(Trash { path: "$r\\a\\target", project: "a", by: "test" })?
+            assert there(a)
+            let out = recover()?
+            assert out.len() == 4
+            assert out[3].status is .Failed
+            std.sys.Fs.rename("$r\\e-away", "$r\\e")?
+            assert there(e)
+            assert out[0].status is .Cleaned && !there(a)
+            assert out[1].status is .Failed && out[1].detail.contains("not the folder") && there(precious)
+            assert out[2].status is .Missing && out[2].detail.contains("nothing was deleted now")
+            assert there(c.path)
+            // What could not be finished is still open, and works once it can.
+            let again = recover()?
+            assert again.len() == 2 && again[0].status is .Failed && again[1].status is .Cleaned && !there(e)
+        }
+    }
+}
+
+test "the log" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let target = rust(r, "app")?
+            let a = log(Trash { path: target.clone(), project: "app", note: "first", by: "claude" })?
+            assert a.kind == "rust_target"
+            let b = log(Trash { path: "$r/app/x/../TARGET/", note: "second \"quoted\"\nline" })?
+            assert b.id == a.id && b.project == "app" && b.by == "claude"
+            let _ = log(Trash { path: "$r\\elsewhere", project: "other", kind: "build", by: "codex" })?
+            assert list("", .None)?.len() == 2
+            assert list("app", .None)?.len() == 1
+            assert list("", .Some(.Missing))?.len() == 1 && list("", .Some(.Logged))?[0].note.contains("quoted")
+            assert read_events()?.len() == 3
+
+            // A writer that died mid-line loses only its own line.
+            let file = "$r\\home\\log.jsonl"
+            let torn = std.sys.Fs.read_text(file)?
+            torn.push("{\"id\":\"torn\",\"path\":\"C:")
+            std.sys.write_text(file, torn)?
+            assert list("", .None)?.len() == 2
+            let c = log(Trash { path: "$r\\third", project: "app", by: "x" })?
+            assert list("", .None)?.len() == 3
+
+            let _ = forget(c.id)?
+            assert list("", .None)?.len() == 2 && read_events()?.len() == 5
+            assert (try { let _ = forget("nope")?; false } catch { Refused | std.sys.IoError { .. } => true })
+            assert record(target, .Failed, "why", 0, false)?.id == a.id
+            assert list("", .Some(.Failed))?[0].detail == "why"
+            for bad in ["target", "\\\\srv\\x\\y", ""] {
+                assert (try { let _ = log(Trash { path: bad.clone() })?; false } catch { Refused | std.sys.IoError { .. } => true })
+            }
+        }
+    }
+}
+
+test "many writers at once lose nothing" {
+    provide { World, std.tasks.PoolTasks } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let ids: Vec<u64> = []
+            for i in 0..64 { ids.push(i) }
+            let file = log_path()?
+            let ok = std.tasks.par_map(ids, { i =>
+                try {
+                    let lock = std.sys.Fs.lock_path(file)?
+                    defer std.sys.Fs.Lock.release(move lock)
+                    append(file, Entry { id: "$i", path: "$r\\n$i", project: "p" })?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+            })
+            assert !ok.contains(false)
+            assert list("p", .None)?.len() == 64
+            assert read_events()?.len() == 64
+        }
+    }
+}
+
+test "only one clean at a time" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let target = rust(r, "app")?
+            let plan = preview([Want { path: target.clone() }])?
+            let lock = clean_lock()?
+            let said = try { let _ = execute(plan.id)?; "ran" } catch { Refused { why } => why, std.sys.IoError { .. } => "io" }
+            std.sys.Fs.Lock.release(move lock)
+            assert said.contains("another clean")
+            // Being turned away does not use the plan up.
+            assert execute(plan.id)?[0].status is .Cleaned
+        }
+    }
+}
+
+/// Leaves one tiny folder named bloodlet-test-recycled in this drive's Recycle Bin.
+@tag("recycle")
+test "anything unrecognised goes to the Recycle Bin" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let _ = put(r, "bloodlet-test-recycled/note.txt", "made by a bloodlet test")?
+            let dir = "$r\\bloodlet-test-recycled"
+            let _ = log(Trash { path: dir.clone(), project: "p", kind: "scratch", by: "test" })?
+            assert one(dir)?.action is .Recycle
+            let o = go(dir)?
+            assert o.detail == ""
+            assert o.status is .Recycled && !there(dir)
+            assert list("p", .Some(.Recycled))?.len() == 1
+        }
+    }
+}
+
+test "what does not fit in the Recycle Bin is left alone" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            // 1 TB on paper, nothing on disk.
+            let big = put(r, "big/sparse.bin", "")?
+            assert_ok(cmd(["fsutil", "sparse", "setflag", big.clone()])?)
+            let fd = std.sys.Fs.open(big, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, 1_099_511_627_776)?
+            let o = go("$r\\big")?
+            assert o.status is .Failed && o.detail.contains("does not fit")
+            assert there(big)
+        }
+    }
+}
+
+test "what the shell would delete for good is left alone" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            // Past MAX_PATH inside: the shell cannot recycle that and would destroy it instead.
+            let deep = "deep"
+            for _ in 0..12 { deep.push("/a-rather-long-folder-name-to-pass-the-limit") }
+            let far = put(r, "$deep/x.txt", "x")?
+            let near = put(r, "deep/y.txt", "y")?
+            let o = go("$r\\deep")?
+            assert o.status is .Failed && o.detail.contains("delete it for good")
+            assert there(far) && there(near)
+        }
+    }
+}
+
+priv fn by_hand(path: str, how: ByHand) -> Item needs { Host } fails { Refused, std.sys.IoError } {
+    preview_by_hand([Want { path: path.clone(), size: 7 }], how)?.items[0].clone()
+}
+
+priv fn go_by_hand(path: str, how: ByHand) -> Outcome needs { Host } fails { Refused, std.sys.IoError } {
+    let plan = preview_by_hand([Want { path: path.clone() }], how)?
+    execute_by_hand(plan.id)?[0].clone()
+}
+
+priv fn refusal(plan: str, hand: bool) -> str needs { Host } {
+    try {
+        let _ = if hand { execute_by_hand(plan)? } else { execute(plan)? }
+        "ran"
+    } catch { Refused { why } => why, std.sys.IoError { .. } => "io" }
+}
+
+test "by hand any folder or file goes for good, and agents cannot carry that plan out" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let doc = put(r, "stuff/in/a.txt", "a")?
+            let ro = put(r, "one file.txt", "b")?
+            assert_ok(cmd(["attrib", "+R", ro.clone()])?)
+            let target = rust(r, "app")?
+            let plan = preview_by_hand([Want { path: "$r\\stuff", size: 5 }, Want { path: ro.clone() }, Want { path: target.clone() }, Want { path: "$r\\no" }], .Permanent)?
+            assert plan.by_hand && there(doc)
+            assert plan.items[0].action is .Delete && !plan.items[0].is_file && plan.items[0].size == 5 && plan.items[0].kind == ""
+            assert plan.items[1].action is .Delete && plan.items[1].is_file
+            assert plan.items[2].kind == "rust_target"
+            assert plan.items[3].reason == "does not exist"
+
+            assert refusal(plan.id, false).contains("made by hand")
+            assert there(doc) && there(ro) && there(target)
+            let ordinary = preview([Want { path: target.clone() }, Want { path: "$r\\stuff" }, Want { path: ro.clone() }])?
+            assert ordinary.items[1].action is .Recycle && ordinary.items[2].action is .Refused
+            assert refusal(ordinary.id, true) == "not a plan made by hand"
+            assert there(target)
+
+            // Neither refusal used the plan up.
+            let out = execute_by_hand(plan.id)?
+            for i in 0..3 { assert out[i].detail == "" && out[i].status is .Cleaned }
+            assert out[3].status is .Failed
+            assert !there("$r\\stuff") && !there(ro) && !there(target)
+            assert refusal(plan.id, true).contains("already used")
+            assert execute(ordinary.id)?[0].status is .Missing
+        }
+    }
+}
+
+test "by hand a repository can only be recycled" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let _ = put(r, "top/.git/HEAD", "")?
+            let _ = put(r, "below/a/b/c/.git/HEAD", "")?
+            let _ = put(r, "worktree/w/.git", "gitdir: x")?
+            for f in ["HEAD", "objects/x", "refs/x"] { let _ = put(r, "bare/x.git/$f", "")? }
+            for name in ["top", "below", "worktree", "bare"] {
+                let gone = by_hand("$r\\$name", .Permanent)?
+                assert gone.action is .Refused && gone.repo && gone.reason.contains("git repository")
+                let bin = by_hand("$r\\$name", .Recycle)?
+                assert bin.action is .Recycle && bin.repo
+                assert go_by_hand("$r\\$name", .Permanent)?.status is .Failed && there("$r\\$name")
+            }
+            // Only looks like one.
+            let _ = put(r, "plain/HEAD", "")?
+            let _ = put(r, "plain/objects/refs/.gitignore", "")?
+            assert by_hand("$r\\plain", .Permanent)? .action is .Delete
+            // A link to a repository is not a repository below.
+            junction("$r\\plain\\link", "$r\\top")?
+            assert !by_hand("$r\\plain", .Permanent)?.repo
+
+            // One that appears after the preview.
+            let gone = preview_by_hand([Want { path: "$r\\plain" }], .Permanent)?
+            let bin = preview_by_hand([Want { path: "$r\\plain" }], .Recycle)?
+            let _ = put(r, "plain/deep/.git/HEAD", "")?
+            for id in [gone.id, bin.id] {
+                let o = execute_by_hand(id)?[0].clone()
+                assert o.status is .Failed && o.detail.contains("now contains a git repository")
+            }
+            assert there("$r\\plain\\HEAD") && there("$r\\top\\.git\\HEAD")
+        }
+    }
+}
+
+test "by hand the protected places stay protected" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = std.os.physical_path(t.path())?
+        let safe = "$r\\Protected Folder"
+        let file = put(r, "Protected Folder/in/x.txt", "x")?
+        let _ = put(r, "repo/.git/HEAD", "")?
+        let _ = put(r, "tree/.git", "gitdir: x")?
+        let _ = put(r, "x/.cargo/bin/a", "")?
+        let _ = put(r, "x/.rustup/a", "")?
+        junction("$r\\jump", safe)?
+        if cmd(["mklink", "$r\\symfile", file.clone()])? {} else { std.sys.Stdio.eprintln("file symlink needs a privilege here, NOT TESTED") }
+        let g = Guard { inside: [key(safe)], top: [key("$r\\top")] }
+        let _ = put(r, "top/mine.txt", "")?
+        let bad = [
+            safe.clone(), "$safe\\in", file, "$r\\PROTECTED folder\\in\\X.TXT", "$file.", "$file ", "$file::$$DATA", "\\\\?\\$file",
+            "$r\\jump", "$r\\jump\\in", "$r\\jump\\in\\x.txt", "$r\\symfile", r.clone(), "$r\\top", "$r\\repo\\.git", "$r\\repo\\.git\\HEAD",
+            "$r\\tree\\.git", "$r\\x\\.cargo", "$r\\x\\.rustup", "x.txt", "C:\\", "\\\\localhost\\c$$\\x", "$file\\y",
+        ]
+        for how in [ByHand.Recycle, ByHand.Permanent] {
+            for p in bad {
+                let i = judge_by_hand(g, Want { path: p.clone() }, how)
+                if !(i.action is .Refused) { let _ = dbg(p.clone()) }
+                assert i.action is .Refused && i.reason != ""
+            }
+            assert !(judge_by_hand(g, Want { path: "$r\\top\\mine.txt" }, how).action is .Refused)
+        }
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            for p in ["$r\\home", "$r\\home\\plans", r] { assert by_hand(p, .Permanent)?.reason.contains("protected") }
+        }
+    }
+}
+
+test "by hand links inside are not followed, and other names of a file keep it" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let precious = put(r, "precious/keep.txt", "keep me")?
+            let ro = put(r, "stuff/ro.txt", "x")?
+            assert_ok(cmd(["attrib", "+R", ro.clone()])?)
+            assert_ok(cmd(["mklink", "/H", "$r\\other-name.txt", ro])?)
+            junction("$r\\stuff\\jump", "$r\\precious")?
+            if cmd(["mklink", "/D", "$r\\stuff\\symdir", "$r\\precious"])? { assert_ok(cmd(["mklink", "$r\\stuff\\sym", precious.clone()])?) }
+            let deep = "stuff"
+            for _ in 0..12 { deep.push("/a-rather-long-folder-name-to-pass-the-limit") }
+            let _ = put(r, "$deep/x.txt", "x")?
+            let o = go_by_hand("$r\\stuff", .Permanent)?
+            assert o.detail == "" && o.status is .Cleaned && !there("$r\\stuff")
+            assert std.sys.Fs.read_text(precious)? == "keep me"
+            assert std.sys.Fs.read_text("$r\\other-name.txt")? == "x"
+        }
+    }
+}
+
+/// `recover_by_hand` while `file` is held open.
+priv fn held(file: str) -> Vec<Outcome> needs { Host, std.sys.Process } fails { Refused, std.sys.IoError } {
+    let h = hold(file)?
+    defer std.sys.IoChild.abort(move h)
+    recover_by_hand()?
+}
+
+test "a file locked midway: the rest goes, it is reported, and only the window finishes it" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            for i in 0..5 { let _ = put(r, "stuff/d$i/a.txt", "a")? }
+            let _ = put(r, "stuff/d2/locked.txt", "l")?
+            let temp = stage(Guard.load()?, by_hand("$r\\stuff", .Permanent)?, true)?
+            assert there(temp) && !there("$r\\stuff")
+            // Agents neither see nor finish it, not even by planning the same path again.
+            assert unfinished()? == [] && unfinished_by_hand()? == ["$r\\stuff"]
+            assert recover()? == [] && there("$temp\\d0\\a.txt")
+            let again = one(rust(r, "stuff/x")?)?
+            assert again.action is .Delete
+
+            let out = held("$temp\\d2\\locked.txt")?
+            assert out.len() == 1 && out[0].status is .Failed
+            assert out[0].detail.contains("partly deleted") && out[0].detail.contains("1 of the things in it, first d2\\locked.txt: a program has it open")
+            assert there("$temp\\d2\\locked.txt") && std.sys.Fs.list(temp)?.len() == 1 && std.sys.Fs.list("$temp\\d2")?.len() == 1
+
+            // A repository put there meanwhile is not deleted.
+            let _ = put(temp, "d2/.git/HEAD", "")?
+            assert recover_by_hand()?[0].detail.contains("now contains a git repository")
+            std.sys.Fs.remove_tree("$temp\\d2\\.git")?
+            assert recover_by_hand()?[0].status is .Cleaned && !there(temp)
+            assert unfinished_by_hand()? == [] && recover_by_hand()? == []
+        }
+    }
+}
+
+test "an ordinary clean does not finish what was ordered by hand at the same path" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            // Not trash yet when it was picked by hand.
+            let _ = put(r, "app/target/mine.txt", "")?
+            let temp = stage(Guard.load()?, by_hand("$r\\app\\target", .Permanent)?, true)?
+            let target = rust(r, "app")?
+            assert go(target)?.detail.contains("ordered by hand")
+            assert there(temp) && there(target)
+            assert go_by_hand(target, .Permanent)?.status is .Cleaned
+            assert !there(temp) && !there(target)
+        }
+    }
+}
+
+test "a changed plan file gets nothing past the checks" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let doc = put(r, "stuff/a.txt", "a")?
+            for is_file in ["false", "true"] {
+                for kind in ["", "rust_target"] {
+                    let plan = preview([Want { path: "$r\\stuff" }])?
+                    let file = "$r\\home\\plans\\${plan.id}.json"
+                    let text = std.sys.Fs.read_text(file)?
+                    let changed = text.replace("\"recycle\"", "\"delete\"").replace("\"is_file\":false", "\"is_file\":$is_file").replace("\"kind\":\"\"", "\"kind\":\"$kind\"")
+                    assert changed != text && changed.contains("\"is_file\":$is_file")
+                    std.sys.write_text(file, changed)?
+                    let o = execute(plan.id)?[0].clone()
+                    assert o.status is .Failed && o.detail.starts_with("refused") && there(doc)
+                }
+            }
+        }
+    }
+}
+
+test "trash that becomes a repository after the preview stays where it is" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let target = rust(r, "app")?
+            let plan = preview_by_hand([Want { path: target.clone() }], .Permanent)?
+            let _ = put(target, ".git/HEAD", "")?
+            assert execute_by_hand(plan.id)?[0].detail.contains("now contains a git repository")
+            assert there("$target\\.git\\HEAD")
+            assert by_hand(target, .Permanent)?.repo
+        }
+    }
+}
+
+test "by hand a file in use or swapped stays" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let busy = put(r, "busy.txt", "b")?
+            let shared = put(r, "shared.txt", "s")?
+            let swapped = put(r, "swapped.txt", "old")?
+            let folder = put(r, "folder", "file now")?
+            let plan = preview_by_hand([Want { path: busy.clone() }, Want { path: shared.clone() }, Want { path: swapped.clone() }, Want { path: folder.clone() }], .Permanent)?
+            let h = hold(busy)?
+            defer std.sys.IoChild.abort(move h)
+            let fd = std.sys.Fs.open(shared, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.rename(swapped, "$swapped-old")?
+            let _ = put(r, "swapped.txt", "new")?
+            std.sys.Fs.rename(folder, "$folder-old")?
+            let inside = put(r, "folder/x", "")?
+            let out = execute_by_hand(plan.id)?
+            for i in 0..4 {
+                std.sys.Stdio.eprintln(out[i].detail)
+                assert out[i].status is .Failed
+            }
+            assert out[1].detail.contains("a program has it open")
+            assert there(busy) && there(shared) && there(swapped) && there("$swapped-old") && there(inside) && there("$folder-old")
+        }
+    }
+}
+
+test "many files go in parallel" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            for d in 0..20 { for i in 0..100 { let _ = put(r, "many/a/b${d % 5}/c$d/f$i", "x")? } }
+            for i in 0..1500 { let _ = put(r, "many/a-longer-name-so-that-one-folder-needs-several-batches-$i", "")? }
+            let plan = preview_by_hand([Want { path: "$r\\many" }], .Permanent)?
+            assert execute_by_hand(plan.id)?[0].status is .Cleaned && !there("$r\\many")
+        }
+    }
+}
+
+priv fn id_of(path: str) -> std.sys.FileId needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let .Some(id) = std.sys.Fs.lstat(path)?.file_id() else { fail NotFound {} }
+    id
+}
+
+/// A copy of a Windows program that waits for its input, running from `path`.
+priv fn running(path: str) -> std.sys.IoChild needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    assert_ok(cmd(["copy", "C:\\Windows\\System32\\sort.exe", path.clone()])?)
+    std.sys.spawn_io(std.sys.command(path), .piped())?
+}
+
+test "a folder with a running program in it is in use and stays whole" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let target = rust(r, "app")?
+            let doc = put(r, "stuff/a.txt", "a")?
+            let p1 = running("$target\\debug\\app.exe")?
+            defer std.sys.IoChild.abort(move p1)
+            let p2 = running("$r\\stuff\\tool.exe")?
+            defer std.sys.IoChild.abort(move p2)
+            let o = go(target)?
+            assert o.detail == "in use: debug\\app.exe is running"
+            assert o.status is .Failed && there("$target\\debug\\deps\\a.rlib") && there("$target\\.rustc_info.json")
+            assert go_by_hand("$r\\stuff", .Permanent)?.detail == "in use: tool.exe is running"
+            assert there(doc)
+            // It has its own name back, and nothing is left to finish.
+            assert std.sys.Fs.list("$r\\app")?.len() == 2
+            assert unfinished()? == [] && unfinished_by_hand()? == []
+        }
+    }
+}
+
+priv fn found_in(path: str, id: std.sys.FileId, repo: bool) -> str needs { Shell } {
+    try { probe(path, id, repo)?; "" } catch { Stop { why, .. } => why }
+}
+
+test "after the rename a repository or another folder is still noticed" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = std.os.physical_path(t.path())?
+        let _ = put(r, "a/deep/.git/HEAD", "")?
+        let _ = put(r, "b/x", "")?
+        let a = id_of("$r\\a")?
+        assert found_in("$r\\a", a, true).contains("git repository")
+        assert found_in("$r\\a", a, false) == ""
+        assert found_in("$r\\b", a, true).contains("not the folder")
+    }
+}
+
+test "a rename or recycling that finds another thing at the path leaves it" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = std.os.physical_path(t.path())?
+        let _ = put(r, "old/x", "")?
+        let _ = put(r, "new/x", "")?
+        let _ = put(r, "real/in/x", "")?
+        junction("$r\\jump", "$r\\real")?
+        // As if swapped in just after the check; the second is the right folder, but through a link.
+        for (path, id) in [("$r\\new", id_of("$r\\old")?), ("$r\\jump\\in", id_of("$r\\real\\in")?)] {
+            let said = try { rename(path, id, "moved")?; "" } catch { Stop { why, .. } => why }
+            assert said.contains("another folder") && there(path)
+            let hr: u32 = 0
+            assert Shell.recycle(std.sys.utf8_to_utf16_nul(path), id.dev, id.low, id.high, mut hr) == 7
+            assert there("$path\\x")
+        }
+        rename("$r\\old", id_of("$r\\old")?, "moved")?
+        assert there("$r\\moved\\x") && !there("$r\\old")
+    }
+}
+
+test "deleting a file does not lose track of an unfinished folder at its path" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let _ = put(r, "thing/x", "")?
+            let temp = stage(Guard.load()?, by_hand("$r\\thing", .Permanent)?, true)?
+            assert go_by_hand(put(r, "thing", "now a file")?, .Permanent)?.status is .Cleaned
+            assert unfinished_by_hand()? == ["$r\\thing"] && there(temp)
+            assert recover_by_hand()?[0].status is .Cleaned && !there(temp)
+        }
+    }
+}
+
+test "a changed log line does not make an agent finish what is no trash" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let doc = put(r, "stuff/a.txt", "a")?
+            let temp = stage(Guard.load()?, by_hand("$r\\stuff", .Permanent)?, true)?
+            let file = "$r\\home\\log.jsonl"
+            let text = std.sys.Fs.read_text(file)?
+            let forged = text.replace("\"by_hand\":true", "\"by_hand\":false").replace("\"kind\":\"\"", "\"kind\":\"rust_target\"")
+            assert forged != text
+            std.sys.write_text(file, forged)?
+            assert recover()? == [] && there("$temp\\a.txt") && !there(doc)
+            assert unfinished()? == [] && unfinished_by_hand()?.len() == 1
+        }
+    }
+}
+
+/// Leaves two tiny things named bloodlet-test-by-hand in this drive's Recycle Bin.
+@tag("recycle")
+test "by hand a file and a repository go to the Recycle Bin" {
+    provide { World } {
+        let t = fixture()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Overlay(own_home(r)?) } {
+            let file = put(r, "bloodlet-test-by-hand.txt", "made by a bloodlet test")?
+            let _ = put(r, "bloodlet-test-by-hand/in/.git/HEAD", "made by a bloodlet test")?
+            for path in [file, "$r\\bloodlet-test-by-hand"] {
+                let o = go_by_hand(path, .Recycle)?
+                assert o.detail == "" && o.status is .Recycled && !there(path)
+            }
+        }
+    }
+}

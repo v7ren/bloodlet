@@ -1,0 +1,29 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- Installs for one user, so it needs no administrator rights. -->
+  <Package Name="bloodlet" Manufacturer="v7ren" Version="0.1.0" UpgradeCode="F1876AE2-C061-40ED-BB58-23B4B96DBBB5" Scope="perUser" Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of bloodlet is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Icon Id="app.ico" SourceFile="gui\bloodlet.ico" />
+    <Property Id="ARPPRODUCTICON" Value="app.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/v7ren/bloodlet" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="Programs" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="bloodlet" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main">
+      <Component Directory="INSTALLFOLDER" Guid="E093655E-51E9-403C-9E06-5A1BFEE7D9F9">
+        <File Source="dist\bloodlet.exe" />
+        <File Id="Window" Source="dist\bloodlet-gui.exe" />
+        <File Source="installer\NOTICES.txt" />
+        <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="bloodlet" Target="[#Window]" WorkingDirectory="INSTALLFOLDER" Description="Shows what fills a drive and clears build trash" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemovePrograms" Directory="Programs" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\bloodlet" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>

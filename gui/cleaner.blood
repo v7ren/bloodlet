@@ -1,0 +1,574 @@
+/// Draws the Cleaner page: the drives, the rings of the shown root, and its trash with the one button.
+namespace bloodlet_gui
+
+/// Where things are on the page, in points from the window's corner.
+@derive(Copy)
+pub struct Frame {
+    /// The rings: their middle and radius.
+    pub x: f32
+    pub y: f32
+    pub r: f32
+    /// The column with the trash, and the list in it.
+    pub side: ui.Rect
+    pub list: ui.Rect
+    /// Too low for the large number.
+    pub low: bool
+}
+
+const DRIVES_Y: f32 = 72.0
+const DRIVES_W: f32 = 210.0
+/// How far an arc comes out when it is pointed at.
+const OUT: f32 = 12.0
+
+/// The rings are in the middle of what the column leaves free, as large as fits beside the drives
+/// and the scan's age, which are in the corners.
+pub fn frame(s: State, w: f32, h: f32) -> Frame {
+    let low = h < 740.0
+    let side_w: f32 = if w < 1160.0 { 336.0 } else { 368.0 }
+    let side = ui.Rect { x: w - SIDE - side_w, y: if low { 60.0 } else { 92.0 }, w: side_w, h: h - 60.0 - (if low { 52.0 } else { 92.0 }) }
+    let top: f32 = if low { 194.0 } else { 286.0 }
+    let bottom: f32 = if low { 172.0 } else { 190.0 }
+    // Whole rows, so no text is cut at the bottom.
+    let list = ui.Rect { x: side.x, y: top, w: side_w, h: std.f32.floor((h - top - bottom) / TRASH_ROW_H) * TRASH_ROW_H }
+    let room = side.x
+    let r = std.num.min(std.num.min((h - 124.0) / 2.0, room / 2.0 - 44.0), 480.0)
+    let x = room / 2.0
+    let y = (h + 32.0) / 2.0
+    let below = DRIVES_Y + 32.0 * (s.drives.len() + (if s.is_drive() { 0 } else { 1 })).to_f32()
+    // Closer to the column first, then smaller.
+    while hits(x, y, r, 200.0, below, h) {
+        if x + r < room - 44.0 { x += 2.0 } else {
+            r -= 2.0
+            x += 2.0
+        }
+    }
+    Frame { x, y, r, side, list, low }
+}
+
+/// Whether the rings reach the drives above left, or the scan's age and its button below left.
+fn hits(x: f32, y: f32, r: f32, right: f32, below: f32, h: f32) -> bool {
+    r > 60.0 && (x < right || std.f32.hypot(x - right, y - below) < r + 4.0 || std.f32.hypot(x - 170.0, h - 100.0 - y) < r + 4.0)
+}
+
+/// Whether the shown root is one of the drives, or there is none.
+fn State.is_drive(s: State) -> bool { s.r.path.is_empty() || s.drives.any({ d => same("${d.name}\\", s.r.path) }) }
+
+/// The shown root in words: "E:" or the folder's name.
+fn State.root_name(s: State) -> str {
+    if s.r.path.ends_with(":\\") { s.r.path[0..s.r.path.len() - 1].clone() } else { leaf_name(s.r.path) }
+}
+
+/// The arc that is pointed at, itself or by way of its row in the list.
+fn State.pointed(s: State) -> Option<bloodlet_gui.rings.Arc> {
+    match s.over {
+        .Arc(what) => {
+            for a in s.r.arcs { if a.what == what { return .Some(a) } }
+            .None
+        }
+        .Row => {
+            let .Some(i) = s.row_trash() else { return .None }
+            let .Some(id) = s.r.trash[i].item.node else { return .None }
+            if s.r.tree.is_empty() { return .None }
+            bloodlet_gui.rings.stands_for(s.r.arcs, s.r.way(id).view_of())
+        }
+        .Nothing => .None
+    }
+}
+
+/// The trash on the selected row.
+fn State.row_trash(s: State) -> Option<u64> { if s.r.trashes.sel < s.r.trash_rows.len() { .Some(s.r.trash_rows[s.r.trashes.sel]) } else { .None } }
+
+/// The row that belongs to what is pointed at.
+pub fn State.marked(s: State) -> Option<u64> {
+    match s.over {
+        .Row => if s.r.trashes.sel < s.r.trash_rows.len() { .Some(s.r.trashes.sel) } else { .None }
+        .Arc(.Trash(id)) => s.r.trash_rows.find_index({ i => s.r.trash[i].item.node == .Some(id) })
+        _ => .None
+    }
+}
+
+fn cleaner(s: State, mut v: ui.View<Msg>) {
+    let f = frame(s, v.width(), v.height())
+    v.stack("main", ui.Box { h: .Fill }) { mut v =>
+        let on = s.pointed()
+        if s.r.tree.is_empty() { v.canvas("rings", ui.Size { w: v.width(), h: v.height() }) { mut c, _ => empty_ring(s, mut c, f) } } else {
+            v.canvas("rings", ui.Size { w: v.width(), h: v.height() }) { mut c, _ => rings(s, mut c, f, on) }
+            v.canvas("starts", ui.Size { w: v.width(), h: v.height() }) { mut c, _ => gaps(s, mut c, f, on, false) }
+            v.canvas("ends", ui.Size { w: v.width(), h: v.height() }) { mut c, _ => gaps(s, mut c, f, on, true) }
+        }
+        v.decorative()
+        v.stack("chart", ui.Box { h: .Fill }) { mut v => words(s, mut v, f, on) }
+        let arcs = s.r.arcs.clone()
+        let over = s.over
+        let busy = s.menu.is_some() || !(s.modal is .None)
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Leave)) { move e =>
+            let at = bloodlet_gui.rings.spot(arcs, ((e.x - f.x) / f.r).to_f64(), ((e.y - f.y) / f.r).to_f64())
+            let to = if at is .On(what) { Over.Arc(what) } else { Over.Nothing }
+            match e.kind {
+                .Down { button, .. } if button is .Left => .Send(.Ring(at))
+                .Down { button, .. } if button is .Right => if at is .On(what) { .Send(.RingMenu { what, x: e.x, y: e.y }) } else { .Pass }
+                // Only what changes something draws a frame.
+                .Move if to != over && !busy => .Send(.Over(to))
+                .Leave if over is .Arc(_) && !busy => .Send(.Over(.Nothing))
+                _ => .Pass
+            }
+        }
+        v.describe_label("Rings")
+        v.describe(0, if s.target() is .Some(t) && s.over is .Arc(_) { "${t.path}, ${short_text(t.size)}" } else { "" })
+        v.col("left", ui.Box { w: .Fixed(DRIVES_W + 40.0), h: .Hug, pad: ui.Insets { left: SIDE - 8.0, top: DRIVES_Y, right: 0.0, bottom: 0.0 } }) { mut v => left(s, mut v) }
+        v.col("scan", ui.Box { w: .Hug, h: .Hug, gap: 10.0, pad: ui.Insets { left: SIDE, top: v.height() - 96.0, right: 0.0, bottom: 0.0 } }) { mut v => scan_state(s, mut v) }
+        v.col("side", ui.Box { h: .Fill, pad: ui.Insets { left: f.side.x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => side(s, mut v, f) }
+    }
+}
+
+fn left(s: State, mut v: ui.View<Msg>) {
+    for i in 0..s.drives.len() { drive(s, mut v, i, true) }
+    if s.is_drive() { return }
+    // A folder that was typed on the Tree page.
+    v.row("folder", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        let name = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_BOLD), color: .Some(ink()) })
+        let short = fit_in(mut v, s.root_name(), DRIVES_W - 30.0, ui.Font.sized(15.0, ui.FACE_BOLD))
+        v.text("n", short, name)
+    }
+}
+
+/// Below left: how old the scan is, or how far it got.
+fn scan_state(s: State, mut v: ui.View<Msg>) {
+    if s.r.path.is_empty() { return }
+    let mine = same(s.scan.root, s.r.path)
+    let st = v.style(text_style(muted(), ui.FACE_REGULAR, false))
+    let text = if !(s.busy is .Idle) && s.modal is .None { status(s) }
+        else if mine && s.scan.stopping { "Stopping…" }
+        else if mine && s.scan.finding { "Finding trash, ${secs_text(s.now - s.scan.started)}" }
+        else if mine && s.r.tree.is_empty() { "Scanning, ${secs_text(s.now - s.scan.started)}" }
+        else if mine { "Scanning again, ${count_text(s.scan.files)} files" }
+        else if s.pending(s.r.path) { "Waiting for ${s.scan.root}" }
+        else if !s.r.error.is_empty() { "Scan failed" }
+        else if s.r.tree.is_empty() { "Not scanned" }
+        else { age(s) }
+    v.text("age", text, st)
+    v.describe_live_polite()
+    if s.pending(s.r.path) || s.busy is .Refreshing | .Stopping {
+        button(mut v, "stop", "Stop", .Plain, !(s.busy is .Stopping) && !(mine && s.scan.stopping), .Stop)
+    } else { button(mut v, "rescan", if !s.r.error.is_empty() { "Try again" } else if s.r.tree.is_empty() { "Scan" } else { "Rescan" }, .Plain, true, .Rescan) }
+}
+
+fn point(f: Frame, r: f32, a: f32) -> ui.canvas.Pt { ui.canvas.Pt { x: f.x + r * std.f32.cos(a), y: f.y + r * std.f32.sin(a) } }
+
+fn arc(mut c: ui.canvas.Ctx, f: Frame, a: bloodlet_gui.rings.Arc, out: f32, color: ui.Color) {
+    let r0 = f.r * bloodlet_gui.rings.INNER[a.ring].to_f32() + out
+    let r1 = f.r * bloodlet_gui.rings.OUTER[a.ring].to_f32() + out
+    c.arc(ui.canvas.Pt { x: f.x, y: f.y }, (r0 + r1) / 2.0, a.from.to_f32(), (a.from + a.span).to_f32(), ui.canvas.StrokeStyle { width: r1 - r0, ink: color, caps: 0 })
+}
+
+/// Whether two angles are the same way, also a whole turn apart.
+fn meet(a: f64, b: f64) -> bool { std.f64.cos(a - b) > 1.0 - 1e-10 }
+
+/// The gap at the start or the end of each arc. Narrow arcs get a narrow gap.
+/// shortcut: a line in the colour of the page, because pkg/ui draws the ends of an arc with jagged edges;
+/// shorten the arcs themselves once it smooths them.
+fn gaps(s: State, mut c: ui.canvas.Ctx, f: Frame, on: Option<bloodlet_gui.rings.Arc>, end: bool) {
+    for i in 0..s.r.arcs.len() {
+        let a = s.r.arcs[i]
+        if a.span > bloodlet_gui.rings.TAU - 0.000_1 { continue }
+        let to = a.from + a.span
+        // Where the next one starts there is a gap already.
+        if end && s.r.arcs.any({ n => n.ring == a.ring && meet(n.from, to) }) { continue }
+        let way = if end { to } else { a.from }
+        let out = if on is .Some(o) && o.what.is_red() && o.ring == a.ring && (meet(o.from, way) || meet(o.from + o.span, way)) { OUT } else { 0.0 }
+        let r0 = f.r * bloodlet_gui.rings.INNER[a.ring].to_f32() - 1.0
+        let r1 = f.r * bloodlet_gui.rings.OUTER[a.ring].to_f32() + 1.0 + out
+        let long = (r0 + r1) / 2.0 * a.span.to_f32()
+        let p = point(f, r0, way.to_f32())
+        let q = point(f, r1, way.to_f32())
+        stroke(mut c, p.x, p.y, q.x, q.y, if long * 0.35 < 3.0 { long * 0.35 } else { 3.0 }, page())
+    }
+}
+
+fn rings(s: State, mut c: ui.canvas.Ctx, f: Frame, on: Option<bloodlet_gui.rings.Arc>) {
+    // The folders down to what is pointed at are black.
+    let way: Vec<u32> = if on is .Some(a) { s.r.way(a.what.node()) } else { [] }
+    for a in s.r.arcs {
+        let here = on is .Some(o) && o.what == a.what
+        let color = if a.what.is_red() { blood_red() }
+            else if here || a.what is .Folder(n) && way.any({ w => w == n }) { ink() }
+            else { rgb(match a.ring { 0 => 0xdbe2ea, 1 => 0xe8edf2, _ => 0xf0f3f6 }) }
+        arc(mut c, f, a, if here && a.what.is_red() { OUT } else { 0.0 }, color)
+    }
+    if on is .Some(a) && a.what.is_red() && s.marked() is .Some(row) { link(s, mut c, f, a, row) }
+}
+
+/// A hairline from the arc to its row, if the row is in sight: straight across, or first around the rings.
+fn link(s: State, mut c: ui.canvas.Ctx, f: Frame, a: bloodlet_gui.rings.Arc, row: u64) {
+    let y = std.f32.round(f.list.y + (row.to_f64() * TRASH_ROW_H.to_f64() - s.scroll(f.list.h)).to_f32()) + 0.5
+    if y < f.list.y || y > f.list.y + f.list.h { return }
+    let r = f.r * bloodlet_gui.rings.OUTER[a.ring].to_f32() + OUT
+    let around = f.r + OUT + 8.0
+    let up = y - f.y
+    if up.abs() >= around { return }
+    if up.abs() < r {
+        let level = std.f32.asin(up / r)
+        if bloodlet_gui.rings.past(level.to_f64(), a.from) < a.span {
+            stroke(mut c, f.x + r * std.f32.cos(level), y, f.side.x, y, 1.0, ink())
+            return
+        }
+    }
+    let level = std.f32.asin(up / around)
+    let mid = (a.from + a.span / 2.0).to_f32()
+    let p = point(f, r, mid)
+    let q = point(f, around, mid)
+    stroke(mut c, p.x, p.y, q.x, q.y, 1.0, ink())
+    let turn = bloodlet_gui.rings.past(level.to_f64(), mid.to_f64()).to_f32()
+    // The short way around.
+    let tau = bloodlet_gui.rings.TAU.to_f32()
+    let (from, to) = if turn < tau / 2.0 { (mid, mid + turn) } else { (mid + turn - tau, mid) }
+    c.arc(ui.canvas.Pt { x: f.x, y: f.y }, around, from, to, ui.canvas.StrokeStyle { width: 1.0, ink: ink(), caps: 0 })
+    stroke(mut c, f.x + around * std.f32.cos(level), y, f.side.x, y, 1.0, ink())
+}
+
+/// Before there is a scan: one pale ring that fills up with what the scan has seen.
+fn empty_ring(s: State, mut c: ui.canvas.Ctx, f: Frame) {
+    let all = bloodlet_gui.rings.Arc { ring: 0, from: 0.0, span: bloodlet_gui.rings.TAU, what: .Rest(0), size: 0 }
+    arc(mut c, f, all, 0.0, rgb(0xe8edf2))
+    if !same(s.scan.root, s.r.path) { return }
+    for d in s.drives {
+        if !same("${d.name}\\", s.r.path) { continue }
+        let part = share(s.scan.bytes, d.total - d.free)
+        let seen = bloodlet_gui.rings.Arc { from: 0.0 - bloodlet_gui.rings.TAU / 4.0, span: bloodlet_gui.rings.TAU * part, ..all }
+        arc(mut c, f, seen, 0.0, ink())
+        for way in [seen.from, seen.from + seen.span] {
+            let p = point(f, f.r * bloodlet_gui.rings.INNER[0].to_f32() - 1.0, way.to_f32())
+            let q = point(f, f.r * bloodlet_gui.rings.OUTER[0].to_f32() + 1.0, way.to_f32())
+            stroke(mut c, p.x, p.y, q.x, q.y, 3.0, page())
+        }
+    }
+}
+
+/// One line of text around `x`, with its middle at `y`.
+fn centred(mut v: ui.View<Msg>, text: str, x: f32, y: f32, size: f32, face: u8, color: ui.Color) {
+    let h = size * 1.4
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x: x - 300.0, y: y - h / 2.0, w: 600.0, h }, color, font: ui.Font.aligned(size, face, .Center) })
+}
+
+/// All text in the rings. Names are only where they fit.
+fn words(s: State, mut v: ui.View<Msg>, f: Frame, on: Option<bloodlet_gui.rings.Arc>) {
+    let hole = f.r * bloodlet_gui.rings.INNER[0].to_f32()
+    // Below that it would be too small to read.
+    let small = if hole < 88.0 { hole / 106.0 } else { 1.0 }
+    let (over, big, under) = middle(s)
+    let back = !s.r.zoom.is_empty()
+    let lift: f32 = if back { 9.0 } else { 0.0 }
+    if !over.is_empty() {
+        let text = fit_in(mut v, over, hole * 1.6, ui.Font.sized(14.0, ui.FACE_REGULAR))
+        centred(mut v, text, f.x, f.y - 42.0 * small - lift - (if small < 1.0 { 2.0 } else { 0.0 }), if small < 1.0 { 13.0 } else { 14.0 }, ui.FACE_REGULAR, ink())
+    }
+    let size = 38.0 * small
+    let w = v.measure_text(big, ui.Font.sized(size, ui.FACE_MEDIUM))
+    if w > hole * 1.8 { size = size * hole * 1.8 / w }
+    tight(mut v, big, f.x - tight_w(mut v, big, size) / 2.0, f.y - 10.0 * small - lift - size * 0.7, size)
+    centred(mut v, under, f.x, f.y + 21.0 * small - lift, if small < 1.0 { 12.0 } else { TEXT }, ui.FACE_REGULAR, muted())
+    if back {
+        let parent = s.r.back()
+        let to = "Back to ${if parent == 0 { s.root_name() } else { s.r.tree[0].name(parent) }}"
+        let text = fit_in(mut v, to, hole * 1.4, ui.Font.sized(TEXT, ui.FACE_SEMIBOLD))
+        centred(mut v, text, f.x, f.y + 41.0 * small - lift + (if small < 1.0 { 3.0 } else { 0.0 }), if small < 1.0 { 12.0 } else { TEXT }, ui.FACE_SEMIBOLD, ink())
+    }
+    let way: Vec<u32> = if on is .Some(a) { s.r.way(a.what.node()) } else { [] }
+    for a in s.r.arcs {
+        let name = match a.what {
+            .Folder(n) => s.arc_name(n)
+            .Trash(n) => s.r.tree[0].name(n)
+            .SmallTrash(_) => "More trash"
+            .Rest(_) => continue
+        }
+        let here = on is .Some(o) && o.what == a.what
+        let light = a.what.is_red() || way.any({ n => n == a.what.node() })
+        name_arc(mut v, f, a, name, if here && a.what.is_red() { OUT } else { 0.0 }, if light { rgb(0xffffff) } else { ink() })
+    }
+    foot(s, mut v, f, on)
+}
+
+/// Large numbers look loose as they are set, so each letter is placed on its own.
+/// shortcut: for plain ASCII such as sizes, use the style's letter spacing once pkg/ui has that on Windows.
+fn tight(mut v: ui.View<Msg>, text: str, x: f32, y: f32, size: f32) {
+    let font = ui.Font.sized(size, ui.FACE_SEMIBOLD)
+    let at = x
+    for i in 0..text.len() {
+        let one = text[i..i + 1].clone()
+        let _ = v.paint_text(one, ui.PaintText { at: ui.Rect { x: at, y, w: size * 1.5, h: size * 1.4 }, color: ink(), font })
+        at += tight_w(mut v, one, size)
+    }
+}
+
+fn tight_w(mut v: ui.View<Msg>, text: str, size: f32) -> f32 { v.measure_text(text, ui.Font.sized(size, ui.FACE_SEMIBOLD)) - size * 0.04 * text.len().to_f32() }
+
+/// Three lines for the middle of the rings.
+fn middle(s: State) -> (str, str, str) {
+    if s.r.path.is_empty() { return ("", "Pick a drive", "to see what fills it") }
+    if s.r.tree.is_empty() {
+        if same(s.scan.root, s.r.path) { return ("${if s.scan.finding { "Finding trash on" } else { "Scanning" }} ${s.root_name()}", short_text(s.scan.bytes), "${count_text(s.scan.files)} files") }
+        if s.pending(s.r.path) { return ("", "Waiting", "for ${s.scan.root}") }
+        return ("", if s.r.error.is_empty() { "Not scanned" } else { "Scan failed" }, "")
+    }
+    let n = s.r.tree[0].node(s.r.middle)
+    let name = if !s.r.zoom.is_empty() { s.r.tree[0].name(s.r.middle) } else if s.is_drive() { "Used on ${s.root_name()}" } else { s.root_name() }
+    (name, short_text(n.alloc), files_text(n.files.to_u64()))
+}
+
+fn files_text(n: u64) -> str {
+    if n == 1 { return "1 file" }
+    if n < 1_000_000 { return "${count_text(n)} files" }
+    let out: str = ""
+    std.text.push_f64(mut out, n.to_f64() / 1_000_000.0, 1)
+    out.push(" million files")
+    out
+}
+
+/// A name with its size, somewhere along the arc where both lines fit.
+fn name_arc(mut v: ui.View<Msg>, f: Frame, a: bloodlet_gui.rings.Arc, name: str, out: f32, color: ui.Color) {
+    let r0 = f.r * bloodlet_gui.rings.INNER[a.ring].to_f32() + out
+    let r1 = f.r * bloodlet_gui.rings.OUTER[a.ring].to_f32() + out
+    // Nothing narrower holds a line.
+    if r1 * a.span.to_f32() < 26.0 { return }
+    let size = short_text(a.size)
+    if lines_at(mut v, f, a, r0, r1, [name.clone(), size.clone()], color) { return }
+    if in_two(name) is .Some(two) && lines_at(mut v, f, a, r0, r1, [two.0, two.1, size.clone()], color) { return }
+    // Too long for its arc: the start of it says more than nothing.
+    let bold = ui.Font.sized(TEXT, ui.FACE_SEMIBOLD)
+    let short = cut(mut v, name, widest(f, a, r0, r1, 13.0), bold, false)
+    if short.len() > 6 && lines_at(mut v, f, a, r0, r1, [short, size.clone()], color) { return }
+    // One line only. Red ones are mostly called "target", so there the size says more.
+    if !a.what.is_red() {
+        let one = cut(mut v, name, widest(f, a, r0, r1, 4.5), bold, false)
+        if (one == name || one.len() > 6) && lines_at(mut v, f, a, r0, r1, [one], color) { return }
+    }
+    let _ = lines_at(mut v, f, a, r0, r1, [size], color)
+}
+
+/// Where along an arc a text may go, best first.
+const PLACES: [f32; 7] = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8]
+
+/// Writes `lines`, parts of the name and the size, where the arc holds them all.
+fn lines_at(mut v: ui.View<Msg>, f: Frame, a: bloodlet_gui.rings.Arc, r0: f32, r1: f32, lines: Vec<str>, color: ui.Color) -> bool {
+    let n = lines.len()
+    let size = short_text(a.size)
+    let faces = lines.map { l => if l == size { ui.FACE_REGULAR } else { ui.FACE_SEMIBOLD } }
+    let w: f32 = 0.0
+    for i in 0..n { w = std.num.max(w, v.measure_text(lines[i], ui.Font.sized(TEXT, faces[i]))) }
+    for part in PLACES {
+        let p = point(f, (r0 + r1) / 2.0, a.from.to_f32() + a.span.to_f32() * part)
+        if !holds(f, a, r0 + 2.0, r1 - 2.0, p.x, p.y, w / 2.0, n.to_f32() * 8.5 - 4.0) { continue }
+        for i in 0..n { centred(mut v, lines[i], p.x, p.y + (i.to_f32() * 2.0 + 1.0 - n.to_f32()) * 8.5, TEXT, faces[i], color) }
+        return true
+    }
+    false
+}
+
+/// The width of the longest text that fits in the arc, `half_h` high above and below its middle.
+fn widest(f: Frame, a: bloodlet_gui.rings.Arc, r0: f32, r1: f32, half_h: f32) -> f32 {
+    let best: f32 = 0.0
+    for part in PLACES {
+        let p = point(f, (r0 + r1) / 2.0, a.from.to_f32() + a.span.to_f32() * part)
+        while best < 150.0 && holds(f, a, r0 + 2.0, r1 - 2.0, p.x, p.y, best + 4.0, half_h) { best += 4.0 }
+    }
+    best * 2.0
+}
+
+/// A name in two lines, broken behind the space, dash or slash closest to its middle.
+fn in_two(name: str) -> Option<(str, str)> {
+    let at: u64 = 0
+    for i in 1..name.len() {
+        if !(name.byte(i - 1) == ' ' || name.byte(i - 1) == '-' || name.byte(i - 1) == '/') { continue }
+        // Whether this one is closer to the middle than the one before it.
+        if at == 0 || i + at < name.len() { at = i }
+    }
+    if at == 0 { .None } else { .Some((name[0..at].trim().clone(), name[at..name.len()].clone())) }
+}
+
+/// Whether a box around `x`, `y` lies in the arc between the radii `r0` and `r1`.
+fn holds(f: Frame, a: bloodlet_gui.rings.Arc, r0: f32, r1: f32, x: f32, y: f32, half_w: f32, half_h: f32) -> bool {
+    for i in [-1.0f32, -0.5, 0.0, 0.5, 1.0] { for j in [-1.0f32, 0.0, 1.0] {
+        let dx = x + half_w * i - f.x
+        let dy = y + half_h * j - f.y
+        let r = std.f32.hypot(dx, dy)
+        if r < r0 || r > r1 { return false }
+        let to = bloodlet_gui.rings.past(std.f32.atan2(dy, dx).to_f64(), a.from)
+        // Room for the gap at both ends.
+        if a.span < 6.28 && (to * r.to_f64() < 3.0 || (a.span - to) * r.to_f64() < 3.0 || to > a.span) { return false }
+    } }
+    true
+}
+
+/// The last line of the page: the whole path of what is pointed at, or what came of the last action.
+fn foot(s: State, mut v: ui.View<Msg>, f: Frame, on: Option<bloodlet_gui.rings.Arc>) {
+    let text = if s.over is .Row && s.row_trash() is .Some(i) { s.r.trash[i].item.path.clone() }
+        else if on is .Some(a) {
+            let path = s.r.tree[0].path(a.what.node())
+            match a.what {
+                .Folder(_) | .Trash(_) => "$path, ${short_text(a.size)}"
+                .SmallTrash(_) => "More trash in $path, ${short_text(a.size)}"
+                .Rest(_) => "Everything else in $path, ${short_text(a.size)}"
+            }
+        } else if s.note == s.r.error { "" } else { s.note.clone() }
+    if text.is_empty() { return }
+    let w = f.side.x - SIDE * 2.0
+    let short = fit(mut v, text, w)
+    let _ = v.paint_text(short, ui.PaintText { at: ui.Rect { x: SIDE, y: v.height() - 22.0, w: w + 20.0, h: 18.0 }, color: ink(), font: ui.Font.sized(TEXT, ui.FACE_REGULAR) })
+}
+
+/// The column with the trash.
+fn side(s: State, mut v: ui.View<Msg>, f: Frame) {
+    let w = f.side.w
+    let known = !s.r.tree.is_empty() || !s.r.trash.is_empty()
+    v.row("title", ui.Box { w: .Fixed(w), h: .Fixed(f.side.y + 28.0), align: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 2.0 } }) { mut v =>
+        let head = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(ink()) })
+        let on = s.root_name()
+        let title = if s.r.path.is_empty() { "Logged trash" }
+            else if s.r.tree.is_empty() && !s.r.trash.is_empty() { "Logged ${if s.is_drive() { "on" } else { "in" }} $on" }
+            else if s.is_drive() { "Trash on $on" } else { "Trash in $on" }
+        let short = fit_in(mut v, title, 180.0, ui.Font.sized(15.0, ui.FACE_REGULAR))
+        v.text("t", short, head)
+        v.space()
+        // A short list needs no search.
+        if s.r.trash.len() > 8 || !s.r.filter.value.is_empty() { filter(s, mut v, "Find in this list", 160.0) }
+    }
+    let (n, size) = s.checked()
+    let number_h: f32 = if !known { 0.0 } else if f.low { 76.0 } else { 100.0 }
+    v.stack("number", ui.Box { w: .Fixed(w), h: .Fixed(number_h) }) { mut v =>
+        if !known { return }
+        let text = if s.r.trash.is_empty() { "0 GB" } else { short_text(s.r.trash_size()) }
+        let pt: f32 = if f.low { 60.0 } else { 88.0 }
+        let wide = tight_w(mut v, text, pt)
+        if wide > w { pt = pt * w / wide }
+        // A 1 has no space of its own on its left.
+        tight(mut v, text, if text.starts_with("1") { 0.0 } else { -3.0 }, 0.0 - pt * 0.17, pt)
+    }
+    let picks_h = if known { f.list.y - f.side.y - 28.0 - number_h } else { 0.0 }
+    // The text of the last choice ends where the column does.
+    v.row("picks", ui.Box { w: .Fixed(w + 4.0), h: .Fixed(picks_h), align: .Start }) { mut v =>
+        if s.r.trash.is_empty() { return }
+        let hidden = s.hidden()
+        let picked = v.style(text_style(if hidden > 0 { ink() } else { muted() }, ui.FACE_REGULAR, false))
+        v.text_box("n", "${count_text(n)} of ${count_text(s.r.trash.len())} selected${if hidden > 0 { ", ${count_text(hidden)} not shown" } else { "" }}", .Hug, .Fixed(24.0), picked)
+        v.space()
+        let all = !s.r.trash_rows.is_empty() && !s.r.trash_rows.any({ i => !s.r.trash[i].checked })
+        plain(mut v, "all", if all { "Select none" } else { "Select all" }, .CheckAll)
+        // That takes the room of the order.
+        if hidden > 0 { return }
+        v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
+        plain(mut v, "order", match s.r.trashes.by { .Date => "Oldest first", .Name => "By name", _ => "Largest first" }, .NextOrder)
+    }
+    v.row("list", ui.Box { w: .Fixed(w + SIDE), h: .Fixed(f.list.y + f.list.h - f.side.y - 28.0 - number_h - picks_h) }) { mut v =>
+        if s.count() > 0 {
+            list(s, mut v, w, f.list.h, s.marked())
+            v.spacer("gap", .Fixed(SIDE - SCROLL_W - 6.0), .Fixed(1.0))
+            scrollbar(s, mut v, f.list.h)
+        } else { nothing(s, mut v, w) }
+    }
+    let over = s.over
+    let sel = s.r.trashes.sel
+    let shown = s.scroll(f.list.h)
+    let many = s.count()
+    let zoomed = !s.r.zoom.is_empty()
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Wheel).with(.Key).with(.Move).with(.Leave)) { move e =>
+        match e.kind {
+            .Move => {
+                let row = ((shown + e.y.to_f64()) / TRASH_ROW_H.to_f64()).to_u64()
+                if row >= many || over is .Row && row == sel { .Pass } else { .Send(.List { ev: .Hover { y: e.y }, at: e.rect }) }
+            }
+            .Leave => if over is .Row { .Send(.Over(.Nothing)) } else { .Pass }
+            .Key { key, .. } if key is .Backspace && zoomed => .Send(.Up)
+            _ => list_reply(move e)
+        }
+    }
+    v.describe_label("Trash")
+    v.describe(0, if s.row_trash() is .Some(i) {
+        "${s.r.trash[i].item.path}, ${short_text(s.r.trash[i].item.size)}, ${if s.r.trash[i].checked { "checked" } else { "not checked" }}"
+    } else { "" })
+    v.spacer("under", .Fixed(1.0), .Fixed(f.side.y + f.side.h - (if f.low { 112.0 } else { 130.0 }) - f.list.y - f.list.h))
+    let good = s.checked_for_good()
+    v.col("sums", ui.Box { w: .Fixed(w), h: .Hug, pad: ui.Insets { left: 0.0, top: if f.low { 10.0 } else { 16.0 }, right: 0.0, bottom: if f.low { 12.0 } else { 18.0 } } }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h: 1.0 }, fill: line() })
+        sum(mut v, "good", "Deleted permanently", good)
+        sum(mut v, "bin", "Moved to the Recycle Bin", size.saturating_sub(good))
+    }
+    let ready = n > 0 && s.busy is .Idle
+    let look = ui.Style {
+        radius: 6.0
+        bg: .Some(if ready { blood_red() } else { ui.Color.clear() })
+        color: .Some(if ready { rgb(0xffffff) } else { muted() })
+        font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD)
+        text_align: .Some(.Center)
+        pad: ui.Insets.xy(12.0, if f.low { 10.0 } else { 14.0 })
+    }
+    let label = if n == 0 { "Nothing selected" } else { "Clean ${short_text(size)}" }
+    let tall: ui.Sizing = .Fixed(if f.low { 44.0 } else { 52.0 })
+    if ready {
+        let st = v.style(ui.Style { hover_bg: .Some(dark_red()), pressed_bg: .Some(rgb(0x9f190f)), ..look })
+        v.button_box("clean", label, .Fixed(w), tall, st, .Ask)
+    } else {
+        v.row("off", ui.Box { w: .Fixed(w), h: tall }) { mut v =>
+            // A text has no ground of its own.
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h: if f.low { 44.0 } else { 52.0 } }, fill: raised(), radius: 6.0 })
+            let st = v.style(look)
+            v.text_box("clean", label, .Fill, .Fill, st)
+            v.describe(ui.DISABLED, "")
+        }
+    }
+}
+
+fn sum(mut v: ui.View<Msg>, key: str, text: str, size: u64) {
+    v.row(key, ui.Box { h: .Fixed(22.0), align: .Center }) { mut v =>
+        let l = v.style(text_style(ink(), ui.FACE_REGULAR, false))
+        let r = v.style(text_style(ink(), ui.FACE_SEMIBOLD, true))
+        v.text("t", text, l)
+        v.space()
+        v.text("s", short_text(size), r)
+    }
+}
+
+/// A small choice in plain text.
+fn plain(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 3.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(chrome()), pad: ui.Insets.xy(4.0, 1.0), ..text_style(ink(), ui.FACE_REGULAR, false) })
+    v.button_box(key, label, .Hug, .Fixed(22.0), st, move msg)
+}
+
+/// In place of the list when it is empty.
+fn nothing(s: State, mut v: ui.View<Msg>, w: f32) {
+    let text = if !s.r.filter.value.trim().is_empty() && !s.r.trash.is_empty() { "Nothing here has \"${s.r.filter.value.trim()}\" in its path." }
+        else if s.r.path.is_empty() { "Pick a drive on the left. Build output and packages that you can make again show up here, and what an AI agent logged." }
+        else if !s.r.tree.is_empty() { "Nothing to clean here." }
+        else if s.pending(s.r.path) { "Trash shows up here when the scan ends. You can look at another drive meanwhile." }
+        else if !s.r.error.is_empty() { s.r.error.clone() }
+        else { "Scan it to find trash." }
+    let st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(muted()) })
+    v.col("none", ui.Box { w: .Fixed(w), pad: ui.Insets.xy(0.0, 16.0) }) { mut v => v.text_box("t", text, .Fill, .Hug, st) }
+}
+
+fn trash_row(s: State, mut v: ui.View<Msg>, at: u64, w: f32, here: bool) {
+    let i = s.r.trash_rows[at]
+    let t = s.r.trash[i].item.clone()
+    let h = TRASH_ROW_H
+    v.stack_ix(at, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h: 1.0 }, fill: if here { ink() } else { line() } })
+        if here { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: h - 1.0, w, h: 1.0 }, fill: ink() }) }
+        let on = s.r.trash[i].checked
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 19.0, w: 16.0, h: 16.0 }, fill: if on { ink() } else { page() }, radius: 3.0, border_w: if on { 0.0 } else { 1.5 }, border_color: rgb(0x6f7683) })
+        let size = short_text(t.size)
+        let big = ui.Font.sized(17.0, ui.FACE_MEDIUM)
+        let size_w = v.measure_text(size, big)
+        let room = w - 30.0 - size_w - 14.0
+        let strong = ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        let name = fit_in(mut v, s.r.trash[i].name, room, strong)
+        let _ = v.paint_text(name, ui.PaintText { at: ui.Rect { x: 30.0, y: 8.0, w: room + 8.0, h: 20.0 }, color: ink(), font: strong })
+        let what = cut(mut v, about(t, s.today), room, ui.Font.sized(TEXT, ui.FACE_REGULAR), false)
+        let _ = v.paint_text(what, ui.PaintText { at: ui.Rect { x: 30.0, y: 27.0, w: room + 8.0, h: 18.0 }, color: muted(), font: ui.Font.sized(TEXT, ui.FACE_REGULAR) })
+        let _ = v.paint_text(size, ui.PaintText { at: ui.Rect { x: w - size_w - 20.0, y: 15.0, w: size_w + 20.0, h: 24.0 }, color: ink(), font: ui.Font.aligned(17.0, ui.FACE_MEDIUM, .Right) })
+        if on {
+            v.canvas("tick", ui.Size { w: 16.0, h: 36.0 }) { mut c, _ =>
+                stroke(mut c, 4.0, 27.2, 6.8, 30.0, 1.6, page())
+                stroke(mut c, 6.4, 30.0, 12.0, 24.4, 1.6, page())
+            }
+        }
+    }
+}

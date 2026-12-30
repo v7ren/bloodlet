@@ -1,0 +1,20 @@
+Package {
+    name: "bloodlet_gui"
+    entry: "bloodlet_gui.main"
+    windows: Windows { icon: "bloodlet.ico", product: "bloodlet", description: "bloodlet" }
+    ffi: Ffi {
+        symbols: ["GetDriveTypeW", "GetCurrentThread", "SetThreadPriority", "bloodlet_open", "bloodlet_reveal", "bloodlet_terminal", "bloodlet_menu_key", "bloodlet_title_bar"]
+        windows: Link {
+            c_sources: ["open_win.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["ole32", "shell32", "shlwapi", "user32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "bloodlet_scan", source: .Path { path: "../scan" }, allow_ffi: true }
+        Dep { name: "bloodlet_clean", source: .Path { path: "../clean" }, caps: [.Fs, .Env, .Clock, .Random], allow_ffi: true }
+    ]
+}

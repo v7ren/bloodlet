@@ -1,0 +1,193 @@
+/// The ring chart of the Cleaner page: how much of the circle each folder gets, and what is where in
+/// it. Angles are radians, clockwise from the right. Radii are parts of the chart's own radius.
+namespace bloodlet_gui.rings
+
+pub const TAU: f64 = 6.283185307179586
+/// Where each of the three rings starts and ends.
+pub const INNER: [f64; 3] = [0.3136, 0.5710, 0.8491]
+pub const OUTER: [f64; 3] = [0.5621, 0.8402, 1.0]
+/// Most arcs in one chart. A canvas draws 256 strokes, and the link to a row takes a few of them.
+pub const MOST: u64 = 240
+
+/// The narrowest arc a folder gets by its size, by ring, and trash, before it is put together with others.
+const FOLDER: [f64; 3] = [0.045, 0.028, 0.02]
+const TRASH: [f64; 3] = [0.012, 0.009, 0.007]
+/// Trash, and a folder that is only shown for it, is drawn at least this wide, about 4 pixels between the gaps, so it can be
+/// seen on a full drive. Its neighbours are a little narrower for that.
+const RED: [f64; 3] = [0.034, 0.024, 0.019]
+
+/// Trash somewhere inside a folder.
+@derive(Copy, Eq)
+pub struct Bit { pub node: u32, pub size: u64 }
+
+/// A folder with what is inside it.
+pub struct Folder {
+    pub node: u32
+    pub size: u64
+    /// Is trash itself; what is inside it does not count again.
+    pub red: bool = false
+    pub kids: Vec<Folder> = []
+    /// All trash below it, less what is inside other trash.
+    pub bits: Vec<Bit> = []
+}
+
+@derive(Copy, Eq)
+pub enum What {
+    Folder(u32)
+    Trash(u32)
+    /// Trash in this folder that is too small for arcs of its own.
+    SmallTrash(u32)
+    /// Everything else in this folder: small folders and its own files.
+    Rest(u32)
+}
+
+pub fn What.node(w: What) -> u32 { match w { .Folder(n) | .Trash(n) | .SmallTrash(n) | .Rest(n) => n } }
+pub fn What.is_red(w: What) -> bool { w is .Trash(_) | .SmallTrash(_) }
+
+@derive(Copy, Eq)
+pub struct Arc { pub ring: u64, pub from: f64, pub span: f64, pub what: What, pub size: u64 }
+
+/// The chart of `top`: its folders, what is in those that hold trash, and outside that the trash
+/// itself, however deep it lies. The largest folder is in the middle of the right side.
+pub fn lay_out(top: Folder) -> Vec<Arc> {
+    if top.red { return [Arc { ring: 0, from: 0.0, span: TAU, what: .Trash(top.node), size: top.size }] }
+    if top.size == 0 { return [] }
+    let coarse = 1.0
+    loop {
+        let out: Vec<Arc> = []
+        split(top, 0, 0.0, TAU, coarse, mut out)
+        if out.len() <= MOST {
+            // The first is the largest.
+            let half = out[0].span / 2.0
+            for a in mut out { a.from -= half }
+            return out
+        }
+        coarse *= 1.5
+    }
+}
+
+fn part(size: u64, of: u64) -> f64 { if of == 0 { 0.0 } else { size.to_f64() / of.to_f64() } }
+
+/// A folder can be reported smaller than what is in it for a moment, after a change on the disk.
+fn whole(f: Folder) -> u64 {
+    let sum: u64 = 0
+    for k in f.kids { sum += k.size }
+    std.num.max(sum, f.size)
+}
+
+/// Puts `parts` one after another from `from` on, over `span`. Red ones, and folders in `lit`, get at least
+/// their share of `RED`; what that takes comes from the others, by how much wider they are.
+fn place(parts: Vec<(What, u64)>, lit: Set<u32>, all: u64, ring: u64, from: f64, span: f64, mut out: Vec<Arc>) {
+    let least = parts.map { p => if p.0.is_red() || p.0 is .Folder(_) | .Rest(_) && lit.contains(p.0.node()) { RED[ring] } else { 0.0 } }
+    let wide: Vec<f64> = []
+    let (over, spare) = (0.0 - span, 0.0f64)
+    for i in 0..parts.len() {
+        let w = std.num.max(span * part(parts[i].1, all), least[i])
+        wide.push(w)
+        over += w
+        spare += w - least[i]
+    }
+    let at = from
+    for i in 0..parts.len() {
+        // In a narrow folder even the least is too much, then all shrink alike.
+        let w = if over <= spare { wide[i] - (if spare > 0.0 { over * (wide[i] - least[i]) / spare } else { 0.0 }) } else { least[i] * span / (over + span - spare) }
+        out.push(Arc { ring, from: at, span: w, what: parts[i].0, size: parts[i].1 })
+        at += w
+    }
+}
+
+fn split(f: Folder, ring: u64, from: f64, span: f64, coarse: f64, mut out: Vec<Arc>) {
+    let all = whole(f)
+    let order: Vec<(u64, u64)> = []
+    for i in 0..f.kids.len() { order.push((f.kids[i].size, i)) }
+    order.sort_by { a, b => b.0.cmp(a.0) }
+    let left = all
+    let small: Vec<Bit> = []
+    let shown: Vec<u64> = []
+    let lit: Set<u32> = Set.new()
+    let parts: Vec<(What, u64)> = []
+    for o in order {
+        let k: view Folder = f.kids[o.1]
+        let wide = span * part(k.size, all)
+        // Trash decides in the outermost ring, where it will be drawn.
+        let holds = k.bits.any({ b => span * part(b.size, all) >= TRASH[2] * coarse })
+        if wide < FOLDER[ring] * coarse && !(k.red && wide >= TRASH[ring] * coarse) && !holds {
+            if k.red { small.push(Bit { node: k.node, size: k.size }) }
+            for b in k.bits { small.push(b) }
+            continue
+        }
+        parts.push((if k.red { What.Trash(k.node) } else { .Folder(k.node) }, k.size))
+        if !k.bits.is_empty() { lit.insert(k.node) }
+        shown.push(o.1)
+        left -= k.size
+    }
+    if left > 0 {
+        parts.push((.Rest(f.node), left))
+        if !small.is_empty() { lit.insert(f.node) }
+    }
+    let first = out.len()
+    place(parts, lit, all, ring, from, span, mut out)
+    for i in 0..shown.len() {
+        let k: view Folder = f.kids[shown[i]]
+        let a = out[first + i]
+        if k.red || k.bits.is_empty() { continue }
+        if ring == 0 { split(k, 1, a.from, a.span, coarse, mut out) } else { crust(k.bits, k.node, k.size, 2, a.from, a.span, coarse, mut out) }
+    }
+    if left > 0 {
+        let a = out[first + shown.len()]
+        crust(small, f.node, left, ring + 1, a.from, a.span, coarse, mut out)
+    }
+}
+
+/// The trash `bits` of the folder `node` as arcs, and the rest of its `size`.
+fn crust(bits: Vec<Bit>, node: u32, size: u64, ring: u64, from: f64, span: f64, coarse: f64, mut out: Vec<Arc>) {
+    let order = bits.clone()
+    order.sort_by { a, b => b.size.cmp(a.size) }
+    let left = size
+    let small: u64 = 0
+    let parts: Vec<(What, u64)> = []
+    for b in order {
+        left = left.saturating_sub(b.size)
+        if span * part(b.size, size) < TRASH[ring] * coarse { small += b.size } else { parts.push((.Trash(b.node), b.size)) }
+    }
+    if small > 0 { parts.push((.SmallTrash(node), small)) }
+    if parts.is_empty() { return }
+    if left > 0 { parts.push((.Rest(node), left)) }
+    place(parts, Set.new(), size, ring, from, span, mut out)
+}
+
+/// `a` as the angle from `from` onwards, 0 up to a full circle.
+pub fn past(a: f64, from: f64) -> f64 {
+    let x = a - from
+    while x < 0.0 { x += TAU }
+    while x >= TAU { x -= TAU }
+    x
+}
+
+@derive(Copy, Eq)
+pub enum Spot { Outside, Middle, On(What) }
+
+/// What is at `x`, `y` from the middle, in radii. The gaps between two rings belong to the inner one.
+pub fn spot(arcs: Vec<Arc>, x: f64, y: f64) -> Spot {
+    let r = std.f64.hypot(x, y)
+    if r < INNER[0] { return .Middle }
+    if r > 1.0 { return .Outside }
+    let ring: u64 = if r < INNER[1] { 0 } else if r < INNER[2] { 1 } else { 2 }
+    let a = std.f64.atan2(y, x)
+    for c in arcs { if c.ring == ring && past(a, c.from) < c.span { return .On(c.what) } }
+    .Outside
+}
+
+/// The arc that stands for the trash folder whose way up to the root is `way`, itself first: its own,
+/// or else that of the closest folder around it.
+pub fn stands_for(arcs: Vec<Arc>, way: [u32]) -> Option<Arc> {
+    for n in way {
+        let folder: Option<Arc> = .None
+        for a in arcs {
+            if a.what == (.Trash(n)) || a.what == (.SmallTrash(n)) { return .Some(a) }
+            if a.what == (.Folder(n)) { folder = .Some(a) }
+        }
+        if folder.is_some() { return folder }
+    }
+    .None
+}

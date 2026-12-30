@@ -1,0 +1,127 @@
+/// The window loop on the main thread, and three workers: for scans of whole roots, for cleaning and
+/// refreshing a folder, and for listing files and opening things. So a long scan holds up nothing else.
+namespace bloodlet_gui
+
+fn worker(jobs: std.sync.Channel<bloodlet_gui.data.Job>, events: std.sync.Channel<bloodlet_gui.data.Event>, stop: std.sync.Atomic<bool>) needs { bloodlet_gui.data.Host } {
+    while (try jobs.recv()).ok() is .Some(job) {
+        bloodlet_gui.data.run(move job, stop, events)
+    }
+}
+
+/// `stop` is for the scan worker (`jobs`), `halt` for the other two.
+fn window(open: str, jobs: std.sync.Channel<bloodlet_gui.data.Job>, work: std.sync.Channel<bloodlet_gui.data.Job>, side: std.sync.Channel<bloodlet_gui.data.Job>, events: std.sync.Channel<bloodlet_gui.data.Event>, stop: std.sync.Atomic<bool>, halt: std.sync.Atomic<bool>) -> u8 needs { ui.WindowHost, std.sys.Clock, bloodlet_gui.data.Win } {
+    let s = State {}
+    let wall = std.sys.Clock.wall()
+    s.today = wall.ns / 1_000_000_000
+    s.zone = (try { std.sys.Clock.zone_offset(wall)? }).ok() ?? 0
+    s.out.push(.Run(.Load))
+    if !open.is_empty() {
+        s.now = std.sys.Clock.now()
+        go(mut s, open)
+    }
+    let spec = ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size { w: 1280.0, h: 800.0 }, min: .Some(ui.Size { w: 960.0, h: 600.0 }), toolbar: .Unified {} }
+        theme: .Light
+    }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let waiting: u64 = 0
+    let opened = false
+    let ago: str = ""
+    loop {
+        // The first job waits for the window: a scan busies every core and would delay it by seconds.
+        let ready: Vec<Out> = if opened { std.mem.take(mut s.out) } else { [] }
+        for o in move ready {
+            r.invalidate(ui.app.MAIN)
+            match move o {
+                .Run(job) => {
+                    stop.store(false, .Release)
+                    waiting += 1
+                    let _ = jobs.send(move job)
+                }
+                .Stop => stop.store(true, .Release)
+                .Work(job) => {
+                    halt.store(false, .Release)
+                    waiting += 1
+                    let _ = work.send(move job)
+                }
+                .Halt => halt.store(true, .Release)
+                .Side(job) => {
+                    waiting += 1
+                    let _ = side.send(move job)
+                }
+                .Copy(path) => {
+                    s.note = if ui.engine.host_clipboard_write(r.window_handle(ui.app.MAIN), path) { "Path copied" } else { "Could not copy the path" }
+                }
+            }
+        }
+        s.now = std.sys.Clock.now()
+        while events.try_recv() is .Ok(ev) {
+            if ev.ends_job() { waiting -= 1 }
+            s.apply(move ev)
+            r.invalidate(ui.app.MAIN)
+        }
+        if s.refocus.is_some() { let _ = r.send(mut s, ui.app.MAIN, .Tick, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds) }) }
+        let now = age(s)
+        if waiting > 0 || !s.out.is_empty() || now != ago { r.invalidate(ui.app.MAIN) }
+        ago = move now
+        let alive = r.next(
+            mut s,
+            { _, mut sh =>
+                sh.window_with(ui.app.MAIN, "bloodlet", spec)
+                // shortcut: polls the worker's channel every 50 ms while a job runs, switch to a real
+                // wake when pkg/ui offers one from Blood (Shell.fd is a stub on Windows in 0.0.26)
+                // Without a job it still wakes now and then, for the age of the scan.
+                sh.every("worker", std.time.millis(if waiting > 0 || !opened { 50 } else { 10_000 }), .Tick)
+            },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds) },
+        )
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { return 2 }
+            opened = true
+            let _ = bloodlet_gui.data.Win.menu_key()
+            let _ = bloodlet_gui.data.Win.title_bar(r.window_handle(ui.app.MAIN), TOP_H, TITLE_TABS.x, TITLE_TABS.w)
+        }
+        if !alive { return 0 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, bloodlet_scan.Kernel32, bloodlet_clean.Shell, bloodlet_gui.data.Win } {
+        // Hidden, for tests: `--open PATH` scans that folder right away.
+        let args = std.os.args()
+        let open = if args.len() == 2 && args[0] == "--open" { args[1].clone() } else { "" }
+        let jobs = std.sync.Channel.unbounded<bloodlet_gui.data.Job>()
+        let work = std.sync.Channel.unbounded<bloodlet_gui.data.Job>()
+        let side = std.sync.Channel.unbounded<bloodlet_gui.data.Job>()
+        let events = std.sync.Channel.unbounded<bloodlet_gui.data.Event>()
+        let stop = std.sync.Atomic.new(false)
+        let halt = std.sync.Atomic.new(false)
+        // The live environment is not shareable with a worker thread; a snapshot is.
+        let code: u8 = provide { std.sys.Env.Snapshot } {
+            scope {
+                let task = fork { worker(jobs, events, stop) }
+                let hand = fork { worker(work, events, halt) }
+                let helper = fork { worker(side, events, halt) }
+                // Stay ahead of the scan's threads, one per core.
+                let _ = bloodlet_gui.data.Win.set_thread_priority(bloodlet_gui.data.Win.current_thread(), 2)
+                let code = window(open, jobs, work, side, events, stop, halt)
+                stop.store(true, .Release)
+                halt.store(true, .Release)
+                jobs.close()
+                work.close()
+                side.close()
+                std.tasks.Task.join_ok(move task)
+                std.tasks.Task.join_ok(move hand)
+                std.tasks.Task.join_ok(move helper)
+                code
+            }
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move work)
+        std.sync.Channel.release(move side)
+        std.sync.Channel.release(move events)
+        code
+    }
+}

@@ -1,0 +1,170 @@
+/// bloodlet's command line.
+namespace bloodlet
+
+priv const USAGE: str = """
+usage: bloodlet <command>
+
+  scan PATH [--json]     what takes the space in a folder, largest first
+  trash PATH             build trash under a folder that clean would delete
+  log PATH [--project NAME] [--kind KIND] [--note TEXT]
+                         put a trash folder on the list
+  list                   the logged trash
+  clean [PATH|ID ...]    print a plan (without arguments: for all logged trash)
+  clean --yes PLAN_ID    carry out that plan
+  mcp                    serve AI agents over stdin and stdout (MCP)
+"""
+
+@derive(cli.Command)
+@cli.Command(name: "bloodlet scan")
+priv struct ScanCommand {
+    @cli.Command(positional: true, help: "The folder")
+    path: str
+    @cli.Command(help: "Print JSON, sizes in bytes")
+    json: bool
+}
+
+@derive(cli.Command)
+@cli.Command(name: "bloodlet trash")
+priv struct TrashCommand {
+    @cli.Command(positional: true, help: "The folder to search")
+    path: str
+}
+
+@derive(cli.Command)
+@cli.Command(name: "bloodlet log")
+priv struct LogCommand {
+    @cli.Command(positional: true, help: "Full path of the folder")
+    path: str
+    @cli.Command(default: "", help: "The project it belongs to")
+    project: str
+    @cli.Command(default: "", help: "What it is")
+    kind: str
+    @cli.Command(default: "", help: "Anything worth knowing")
+    note: str
+}
+
+@derive(Copy, cli.Command)
+@cli.Command(name: "bloodlet list")
+priv struct ListCommand {}
+
+@derive(cli.Command)
+@cli.Command(name: "bloodlet clean")
+priv struct CleanCommand {
+    @cli.Command(help: "Carry out the plan with this id")
+    yes: Option<str>
+    @cli.Command(positional: true, help: "Folder paths or ids from `bloodlet list`")
+    what: Vec<str>
+}
+
+/// "1.5 GB", in the 1024 steps Windows uses.
+priv fn human(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let unit: u64 = 1024
+    for name in ["KB", "MB", "GB"] {
+        if bytes < unit * 1024 { return "${bytes / unit}.${bytes % unit * 10 / unit} $name" }
+        unit *= 1024
+    }
+    "${bytes / unit}.${bytes % unit * 10 / unit} TB"
+}
+
+priv fn row(size: u64) -> str {
+    let text = human(size)
+    let out = ""
+    for _ in text.len()..10 { out.push(" ") }
+    "$out$text  "
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+/// The word the JSON uses for a status or an action.
+priv fn word<T: std.Json>(x: T) -> str { std.json.encode(x).replace("\"", "") }
+
+priv fn scan_command(c: ScanCommand) needs { World, std.sys.Stdio } fails { bloodlet_clean.Refused, std.sys.IoError } {
+    let r = scan_folder(c.path, 50)?
+    if c.json { return say(std.json.encode(r))? }
+    for e in r.entries { say("${row(e.size)}${e.path}${if e.folder { "\\" } else { "" }}")? }
+    if r.omitted > 0 { say("            and ${r.omitted} smaller")? }
+    say("${row(r.size)}total, ${r.files} files in ${r.folders} folders")?
+    if r.unreadable > 0 { say("${r.unreadable} folders could not be read, so the sizes are too low")? }
+}
+
+priv fn trash_command(c: TrashCommand) needs { World, std.sys.Stdio } fails { bloodlet_clean.Refused, std.sys.IoError } {
+    let r = find_trash(c.path, std.u64.MAX)?
+    for i in r.items { say("${row(i.size)}${i.kind}  ${i.path}")? }
+    say("${row(r.size)}total in ${r.count} folders")?
+    if r.unreadable > 0 { say("${r.unreadable} folders could not be read")? }
+}
+
+priv fn log_command(c: LogCommand) needs { World, std.sys.Stdio } fails { bloodlet_clean.Refused, std.sys.IoError } {
+    let e = log_trash(bloodlet_clean.Trash { path: c.path.clone(), project: c.project.clone(), kind: c.kind.clone(), note: c.note.clone(), by: "command line" })?
+    say("logged ${e.path} (${human(e.size)}); clean would ${word(e.action)} it")?
+}
+
+priv fn list_command() needs { World, std.sys.Stdio } fails { bloodlet_clean.Refused, std.sys.IoError } {
+    let r = list_trash("", .None, std.u64.MAX)?
+    for e in r.items {
+        let status = word(e.status)
+        say("${row(e.size)}${e.id}  $status  ${e.project}  ${e.kind}  ${e.path}${if e.detail.is_empty() { "" } else { "  (${e.detail})" }}")?
+    }
+    for u in r.unfinished { say("unfinished deletion, the next clean finishes it: $u")? }
+    if r.items.is_empty() { say("nothing logged")? }
+}
+
+priv fn clean_command(c: CleanCommand) -> u8 needs { World, std.sys.Stdio } fails { bloodlet_clean.Refused, std.sys.IoError } {
+    if c.yes is .Some(id) {
+        if !c.what.is_empty() { fail refused("--yes takes only the plan id") }
+        let r = clean(id)?
+        let failed = r.failed
+        for o in r.results { say(outcome(o))? }
+        for o in r.recovered {
+            if o.status is .Failed { failed += 1 }
+            say(outcome(o))?
+        }
+        say("freed about ${human(r.freed_approx)}")?
+        return if failed == 0 { 0 } else { 1 }
+    }
+    let ids: Vec<str> = []
+    let paths: Vec<str> = []
+    for w in c.what { if w.contains(":") { paths.push(w.clone()) } else { ids.push(w.clone()) } }
+    if c.what.is_empty() { for e in bloodlet_clean.list("", .Some(.Logged))? { ids.push(e.id.clone()) } }
+    let p = preview_clean(ids, paths)?
+    for i in p.items { say("${row(i.size)}${word(i.action)}  ${i.path}${if i.reason.is_empty() { "" } else { "  (${i.reason})" }}")? }
+    for u in p.unfinished { say("finish an interrupted deletion: $u")? }
+    if p.plan_id.is_empty() {
+        say("nothing to clean")?
+    } else {
+        say("${human(p.delete_size)} would be deleted for good, ${human(p.recycle_size)} moved to the Recycle Bin. Nothing was done yet; to do it:")?
+        say("  bloodlet clean --yes ${p.plan_id}")?
+    }
+    0
+}
+
+priv fn outcome(o: bloodlet_clean.Outcome) -> str {
+    "${word(o.status)}  ${o.path}${if o.detail.is_empty() { "" } else { "  (${o.detail})" }}"
+}
+
+priv fn dispatch(command: str, rest: Vec<str>) -> u8 needs { World, std.sys.Stdio } {
+    try {
+        match command {
+            "scan" => { scan_command(cli.parse<ScanCommand>(rest)?)?; 0 }
+            "trash" => { trash_command(cli.parse<TrashCommand>(rest)?)?; 0 }
+            "log" => { log_command(cli.parse<LogCommand>(rest)?)?; 0 }
+            "list" => { let _ = cli.parse<ListCommand>(rest)?; list_command()?; 0 }
+            "clean" => clean_command(cli.parse<CleanCommand>(rest)?)?
+            "mcp" => serve()
+            _ => { std.sys.Stdio.eprintln(USAGE); 2 }
+        }
+    } catch {
+        bloodlet_clean.Refused { why } => { std.sys.Stdio.eprintln("bloodlet: $why"); 1 }
+        std.sys.IoError { kind, path, .. } => { std.sys.Stdio.eprintln("bloodlet: $path ($kind)"); 1 }
+        u => cli.report(u)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, bloodlet_clean.Shell, bloodlet_scan.Kernel32, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.is_empty() { return dispatch("", []) }
+        dispatch(args[0], args.slice(1, args.len()))
+    }
+}

@@ -1,0 +1,1619 @@
+namespace bloodlet_gui.tests
+
+const W: f32 = 1060.0
+const H: f32 = 700.0
+/// The list's height in a window `H` tall.
+const LIST_H: f32 = 460.0
+const LIST: ui.Rect = ui.Rect { x: 0.0, y: 192.0, w: W, h: LIST_H }
+
+fn draw(s: bloodlet_gui.State, mut v: ui.View<bloodlet_gui.Msg>) { bloodlet_gui.draw(s, mut v) }
+fn on(mut s: bloodlet_gui.State, move msg: bloodlet_gui.Msg, move cmds: ui.Cmds<bloodlet_gui.Msg>) -> ui.Cmds<bloodlet_gui.Msg> {
+    bloodlet_gui.on(mut s, move msg, mut cmds)
+    move cmds
+}
+
+bundle World = { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, bloodlet_scan.Kernel32, bloodlet_clean.Shell, bloodlet_gui.data.Win }
+
+fn selected(s: bloodlet_gui.State) -> Option<str> { if s.target() is .Some(t) { .Some(t.path) } else { .None } }
+
+const GB: u64 = 1_073_741_824
+
+fn fixture() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let base = std.sys.Env.var_non_empty("BLOODLET_TEST_DIR") ?? ""
+    if base.is_empty() { std.r#test.fail_msg("set BLOODLET_TEST_DIR to an existing folder for the test files") }
+    std.r#test.TempDir.new_in(base, "gui-test")?
+}
+
+fn put(dir: str, name: str, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write("$dir\\$name", Vec.filled(bytes, 'x'))?
+}
+
+/// dev(work(app(target), web(node_modules)), notes), logged, py, empty: largest first.
+fn disk(r: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$r\\dev\\work\\app", "Cargo.toml", 10)?
+    put("$r\\dev\\work\\app\\target", ".rustc_info.json", 10)?
+    put("$r\\dev\\work\\app\\target\\debug", "a.rlib", 900_000)?
+    // Inside other trash: never a row of its own.
+    put("$r\\dev\\work\\app\\target\\package\\js\\node_modules", "x.js", 5_000)?
+    put("$r\\dev\\work\\app\\target\\package\\js", "package.json", 10)?
+    put("$r\\dev\\work\\web", "package.json", 10)?
+    put("$r\\dev\\work\\web\\node_modules\\left-pad", "index.js", 300_000)?
+    put("$r\\dev\\notes", "n.txt", 20_000)?
+    // The right name without the evidence.
+    put("$r\\dev\\notes\\target", "keep.txt", 5_000)?
+    put("$r\\Logged", "out.bin", 200_000)?
+    put("$r\\py\\__pycache__", "a.pyc", 50_000)?
+    std.sys.Fs.make_dir_all("$r\\empty")?
+}
+
+fn some_trash() -> Vec<bloodlet_gui.data.Trash> {
+    [
+        bloodlet_gui.data.Trash { path: "E:\\dev\\potato\\target", project: "potato", kind: "Rust build", size: 88 * GB, modified: 300 }
+        bloodlet_gui.data.Trash { path: "D:\\work\\renderer\\target", project: "renderer", kind: "Rust build", size: 61 * GB, modified: 200 }
+        bloodlet_gui.data.Trash { path: "D:\\out\\run7", project: "scraper", kind: "agent output", size: 6 * GB, modified: 100, logged_by: "codex" }
+    ]
+}
+
+/// A window with trash but no scan.
+fn loaded() -> bloodlet_gui.State {
+    let s = bloodlet_gui.State { tab: .Folders }
+    s.apply(.Drives { drives: [bloodlet_gui.data.Drive { name: "C:", free: 1, total: 2 }] })
+    s.apply(.Loaded { trash: some_trash(), unfinished: 0, unfinished_by_hand: 0 })
+    s.out = []
+    s
+}
+
+/// A window that scanned `disk`; the files are gone again.
+fn scanned() -> bloodlet_gui.State needs { World, std.test.Asserts } fails { std.sys.IoError, bloodlet_scan.ScanError } {
+    let d = fixture()?
+    defer std.r#test.TempDir.close_quiet(move d)
+    disk(d.path())?
+    let s = loaded()
+    start(mut s, d.path())
+    s.apply(.Scanned { tree: bloodlet_scan.scan(d.path(), bloodlet_scan.Progress.new())?, trash: some_trash() })
+    s
+}
+
+/// Asks for a scan of `path` as the person would, and forgets the job.
+fn start(mut s: bloodlet_gui.State, path: str) {
+    s.path.set(path)
+    bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+    s.out = []
+}
+
+/// `n` rows without `n` folders.
+fn long(n: u64) -> bloodlet_gui.State needs { World, std.test.Asserts } fails { std.sys.IoError, bloodlet_scan.ScanError } {
+    let s = scanned()?
+    while s.r.rows.len() < n { s.r.rows.push(bloodlet_gui.Row { node: 1, parent: 0, depth: 1 }) }
+    s
+}
+
+/// The last two parts of a path.
+fn leaf(path: str) -> str {
+    let p = path.split("\\")
+    "${p[p.len() - 2]}\\${p[p.len() - 1]}"
+}
+
+/// What the preview would answer for the checked rows: the last one is refused.
+fn checks(s: bloodlet_gui.State) -> Vec<bloodlet_gui.data.Check> {
+    let out: Vec<bloodlet_gui.data.Check> = []
+    if s.out[s.out.len() - 1] is .Work(.Check { items }) {
+        for t in items {
+            let refused = t.path.ends_with("run7")
+            out.push(bloodlet_gui.data.Check {
+                target: t.clone(), plan: "plan-${leaf(t.path)}"
+                item: bloodlet_clean.Item { path: std.text.lower(t.path), action: if refused { .Refused } else { .Delete }, reason: if refused { "a git repository" } else { "" }, size: t.size }
+            })
+        }
+    }
+    out
+}
+
+fn outcome(status: bloodlet_clean.Status, freed: u64) -> bloodlet_clean.Outcome {
+    bloodlet_clean.Outcome { path: "x", action: .Delete, status, freed_approx: freed }
+}
+
+struct Win { w: ui.Scene<bloodlet_gui.Msg>, sh: ui.FakeShell }
+
+fn open_win(s: bloodlet_gui.State) -> Win {
+    let win = Win { w: ui.Scene.open<bloodlet_gui.Msg>(256, W, H), sh: ui.FakeShell {} }
+    show(s, mut win)
+    win
+}
+fn show(s: bloodlet_gui.State, mut win: Win) {
+    win.w.invalidate()
+    let _ = win.w.step_with(s, mut win.sh, ui.OutlineText {}, draw)
+}
+fn send(mut s: bloodlet_gui.State, mut win: Win, ev: ui.Input) {
+    win.w.input_with(mut s, ev, draw, on)
+    show(s, mut win)
+}
+fn press(mut s: bloodlet_gui.State, mut win: Win, key: ui.KeyIn) { send(mut s, mut win, .Key { key }) }
+
+fn focus_list(mut s: bloodlet_gui.State, mut win: Win) {
+    let tab = s.tab
+    ui.dispatch_with(mut win.w, mut s, .Tab(tab), draw, on)
+    show(s, mut win)
+}
+
+fn buttons() -> ui.Id { ui.key("root").child("modal").child("panel").child("buttons") }
+
+test "a scan request goes to the worker once, and Stop is queued once" {
+    let s = loaded()
+    bloodlet_gui.on(mut s, .Drive(0), mut ui.Cmds.new())
+    bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+    assert s.out.len() == 1
+    assert s.out[0] is .Run(_)
+    assert s.scan.root == "C:\\"
+    bloodlet_gui.on(mut s, .Dismiss, mut ui.Cmds.new())
+    bloodlet_gui.on(mut s, .Stop, mut ui.Cmds.new())
+    assert s.out.len() == 2
+    assert s.out[1] is .Stop
+    s.apply(.Stopped)
+    assert s.scan.root.is_empty() && s.note.starts_with("Stopped")
+}
+
+test "interrupted deletions are reported at the start" {
+    let s = bloodlet_gui.State { tab: .Folders }
+    s.apply(.Loaded { trash: [], unfinished: 2, unfinished_by_hand: 0 })
+    assert s.note.starts_with("2 interrupted")
+}
+
+test "a bare drive letter scans the drive, not the current folder on it" {
+    let s = loaded()
+    s.path.set(" D: ")
+    bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+    if s.out[0] is .Run(.Scan { root }) { assert root == "D:\\" } else { assert false }
+}
+
+test "a failed or stopped rescan says so and keeps the old tree, also when its result comes late" {
+    provide { World } {
+        let s = scanned()?
+        let rows = s.r.rows.len()
+        s.out = []
+        s.now = 90_000_000_000
+        for how in [0u8, 1, 2] {
+            bloodlet_gui.on(mut s, .Rescan, mut ui.Cmds.new())
+            assert s.out.len() == 1 && s.pending(s.r.path) && s.r.rows.len() == rows
+            // Asked again while it runs: once is enough.
+            bloodlet_gui.on(mut s, .Rescan, mut ui.Cmds.new())
+            assert s.out.len() == 1
+            match how {
+                0 => {
+                    s.apply(.Failed { reason: "gone" })
+                    assert s.note == "gone"
+                }
+                1 => {
+                    bloodlet_gui.on(mut s, .Stop, mut ui.Cmds.new())
+                    s.apply(.Stopped)
+                }
+                _ => {
+                    bloodlet_gui.on(mut s, .Stop, mut ui.Cmds.new())
+                    let d = fixture()?
+                    defer std.r#test.TempDir.close_quiet(move d)
+                    s.apply(.Scanned { tree: bloodlet_scan.scan(d.path(), bloodlet_scan.Progress.new())?, trash: [] })
+                }
+            }
+            assert !s.pending(s.r.path) && s.r.rows.len() == rows && s.r.trash.len() == 3
+            assert bloodlet_gui.age(s) == "Scanned 1 min ago"
+            s.out = []
+        }
+        // An answer nobody asked for.
+        s.apply(.Scanned { tree: bloodlet_scan.scan(std.sys.Env.var("BLOODLET_HOME") ?? "", bloodlet_scan.Progress.new())?, trash: [] })
+        assert s.r.rows.len() == rows
+        // The first scan of a folder has nothing to keep.
+        start(mut s, "Q:\\nope")
+        s.apply(.Failed { reason: "gone" })
+        assert s.r.error == "gone" && s.r.tree.is_empty() && s.others.len() == 1
+    }
+}
+
+test "toggle opens children in place, closes everything below, and paths are right" {
+    provide { World } {
+        let s = scanned()?
+        // The root and dev, Logged, py, empty.
+        assert s.r.rows.len() == 5
+        s.r.toggle(1, mut s.out)
+        s.r.toggle(2, mut s.out)
+        assert s.r.rows.len() == 9
+        let root = s.r.tree[0].path(0)
+        s.r.folders.sel = 3
+        assert selected(s) == .Some("$root\\dev\\work\\app")
+        // Opening above the selected row keeps it selected.
+        s.r.toggle(6, mut s.out)
+        assert selected(s) == .Some("$root\\dev\\work\\app")
+        s.r.toggle(1, mut s.out)
+        assert s.r.rows.len() == 5
+        // Nothing below it.
+        s.r.toggle(4, mut s.out)
+        assert s.r.rows.len() == 5 && !s.r.rows[4].open
+        s.r.toggle(1, mut s.out)
+        assert s.r.rows.len() == 7
+    }
+}
+
+test "arrows walk, expand and collapse the tree in the real layout" {
+    provide { World } {
+        let s = scanned()?
+        let win = open_win(s)
+        focus_list(mut s, mut win)
+        press(mut s, mut win, .Down)
+        assert s.r.folders.sel == 1
+        press(mut s, mut win, .Right)
+        assert s.r.rows.len() == 7
+        press(mut s, mut win, .Right)
+        assert s.r.folders.sel == 2
+        press(mut s, mut win, .Left)
+        assert s.r.folders.sel == 1
+        press(mut s, mut win, .Left)
+        assert s.r.rows.len() == 5
+        press(mut s, mut win, .Enter)
+        assert s.r.rows.len() == 7
+        press(mut s, mut win, .End)
+        assert s.r.folders.sel == 6
+    }
+}
+
+test "the list height the tests use is the laid-out one, and clicks land on rows" {
+    provide { World } {
+        let s = scanned()?
+        let win = open_win(s)
+        let r = win.w.rect_of(bloodlet_gui.list_id()).unwrap_or(ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+        assert r.h == LIST_H
+        send(mut s, mut win, .Down { x: 200.0, y: r.y + 26.0 * 2.5 })
+        send(mut s, mut win, .Up { x: 200.0, y: r.y + 26.0 * 2.5 })
+        assert s.r.folders.sel == 2
+        assert win.w.focused() == bloodlet_gui.list_id()
+        // The arrow of row 1 sits after one indent.
+        send(mut s, mut win, .Down { x: 52.0, y: r.y + 26.0 * 1.5 })
+        assert s.r.rows.len() == 7
+    }
+}
+
+test "scrolling 100k rows stays in range and draws only the visible ones" {
+    provide { World } {
+        let s = long(100_000)?
+        let win = open_win(s)
+        focus_list(mut s, mut win)
+        press(mut s, mut win, .End)
+        assert s.r.folders.sel == s.r.rows.len() - 1
+        let most = s.r.rows.len().to_f64() * 26.0 - LIST_H.to_f64()
+        assert s.r.folders.scroll == most
+        send(mut s, mut win, .Wheel { x: 300.0, y: 400.0, dx: 0.0, dy: 500.0 })
+        assert s.r.folders.scroll == most
+        send(mut s, mut win, .Wheel { x: 300.0, y: 400.0, dx: 0.0, dy: -260.0 })
+        assert s.r.folders.scroll == most - 260.0
+        assert win.w.slab.v.decl.len() < 700
+        press(mut s, mut win, .Home)
+        assert s.r.folders.sel == 0 && s.r.folders.scroll == 0.0
+    }
+}
+
+test "trash sorts, checks survive the sort, and totals follow the checks" {
+    let s = loaded()
+    s.tab = .Trash
+    assert s.r.trash[0].item.project == "potato"
+    let win = open_win(s)
+    focus_list(mut s, mut win)
+    press(mut s, mut win, .Space)
+    assert s.checked().0 == 1
+    let size = s.checked().1
+    bloodlet_gui.on(mut s, .Sort(.Date), mut ui.Cmds.new())
+    assert s.r.trash[0].item.project == "scraper"
+    assert s.checked().1 == size
+    bloodlet_gui.on(mut s, .CheckAll, mut ui.Cmds.new())
+    assert s.checked().0 == s.r.trash.len()
+    bloodlet_gui.on(mut s, .CheckAll, mut ui.Cmds.new())
+    assert s.checked().0 == 0
+}
+
+test "nothing is cleaned without the confirm button: Cancel has the focus, Enter and Escape cancel" {
+    let s = loaded()
+    s.tab = .Trash
+    bloodlet_gui.on(mut s, .CheckAll, mut ui.Cmds.new())
+    let win = open_win(s)
+    for key in [ui.KeyIn.Enter, ui.KeyIn.Escape, ui.KeyIn.Space] {
+        s.out = []
+        ui.dispatch_with(mut win.w, mut s, .Ask, draw, on)
+        show(s, mut win)
+        assert s.modal is .Checking && s.out.len() == 1
+        assert win.w.focused() == bloodlet_gui.safe_id()
+        s.apply(.Checked { checks: checks(s) })
+        show(s, mut win)
+        assert s.modal is .Confirm
+        assert win.w.focused() == bloodlet_gui.safe_id()
+        press(mut s, mut win, key)
+        assert s.modal is .None
+        assert s.out.len() == 1
+    }
+    // Cancelled while the check still runs: its answer opens nothing.
+    ui.dispatch_with(mut win.w, mut s, .Ask, draw, on)
+    show(s, mut win)
+    press(mut s, mut win, .Escape)
+    s.apply(.Checked { checks: checks(s) })
+    assert s.modal is .None && s.busy is .Idle
+}
+
+test "confirming sends exactly the plans shown, without refused ones, and results drop only what was cleaned" {
+    let s = loaded()
+    s.tab = .Trash
+    bloodlet_gui.on(mut s, .CheckAll, mut ui.Cmds.new())
+    let win = open_win(s)
+    ui.dispatch_with(mut win.w, mut s, .Ask, draw, on)
+    s.apply(.Checked { checks: checks(s) })
+    s.out = []
+    show(s, mut win)
+    assert bloodlet_gui.modal_title(s) == "Clean 2 items, 149 GB?"
+    press(mut s, mut win, .F { n: 5 })
+    assert s.busy is .Idle
+    send(mut s, mut win, .Activate { id: buttons().child("confirm") })
+    assert s.modal is .Cleaning && s.busy is .Cleaning
+    assert s.out.len() == 1
+    if s.out[0] is .Work(.Clean { checks }) {
+        assert checks.len() == 2
+        assert checks[0].plan == "plan-potato\\target" && checks[1].plan == "plan-renderer\\target"
+    } else { assert false }
+    s.apply(.Cleaned { done: [outcome(.Failed, 0), outcome(.Cleaned, GB)], gone: [false, true], unfinished: 0, recovered: [] })
+    assert s.r.trash.len() == 2
+    assert s.r.trash[0].item.project == "potato" && s.r.trash[1].item.project == "scraper"
+    assert bloodlet_gui.modal_title(s) == "Freed about 1.0 GB"
+    show(s, mut win)
+    press(mut s, mut win, .Escape)
+    assert s.modal is .None
+}
+
+test "when every item is refused there is nothing to confirm" {
+    let s = loaded()
+    s.r.trash[2].checked = true
+    bloodlet_gui.on(mut s, .Ask, mut ui.Cmds.new())
+    s.apply(.Checked { checks: checks(s) })
+    s.out = []
+    bloodlet_gui.on(mut s, .Confirm, mut ui.Cmds.new())
+    assert s.modal is .Confirm && s.out.is_empty()
+    let win = open_win(s)
+    assert win.w.rect_of(buttons().child("confirm")) is .None
+}
+
+test "a stopped clean says how many items were not reached, and keeps them" {
+    let s = loaded()
+    s.r.trash[0].checked = true
+    s.r.trash[1].checked = true
+    bloodlet_gui.on(mut s, .Ask, mut ui.Cmds.new())
+    s.apply(.Checked { checks: checks(s) })
+    bloodlet_gui.on(mut s, .Confirm, mut ui.Cmds.new())
+    bloodlet_gui.on(mut s, .Dismiss, mut ui.Cmds.new())
+    assert s.busy is .Stopping && s.modal is .Cleaning
+    s.apply(.Cleaned { done: [outcome(.Recycled, 0)], gone: [true], unfinished: 0, recovered: [] })
+    assert bloodlet_gui.modal_title(s) == "Freed about 0 B, stopped before 1 item"
+    assert s.r.trash.len() == 2 && s.r.trash[0].item.project == "renderer"
+}
+
+test "Open in Explorer and Copy path queue the selected path" {
+    provide { World } {
+        let s = scanned()?
+        s.out = []
+        s.r.folders.sel = 1
+        bloodlet_gui.on(mut s, .Act(.Reveal), mut ui.Cmds.new())
+        s.tab = .Trash
+        bloodlet_gui.on(mut s, .Act(.Copy), mut ui.Cmds.new())
+        assert s.out.len() == 2
+        if s.out[0] is .Side(.Reveal { path }) { assert path.ends_with("\\dev") } else { assert false }
+        if s.out[1] is .Copy(p) { assert p == "E:\\dev\\potato\\target" } else { assert false }
+    }
+}
+
+test "numbers read well" {
+    assert bloodlet_gui.size_text(0) == "0 B"
+    assert bloodlet_gui.size_text(1536) == "1.5 KB"
+    assert bloodlet_gui.size_text(953 * 1_073_741_824) == "953 GB"
+    assert bloodlet_gui.count_text(1_231_980) == "1,231,980"
+    assert bloodlet_gui.count_text(999) == "999"
+    assert bloodlet_gui.age_text(-5) == "used today"
+    assert bloodlet_gui.age_text(41 * 86_400) == "41 days old"
+    assert bloodlet_gui.short_text(83 * 1_048_576) == "83 MB" && bloodlet_gui.short_text(4_400_000) == "4.2 MB" && bloodlet_gui.short_text(130 * 1_048_576) == "130 MB"
+    // Rounded, not cut, and in step with the longer form in the dialog.
+    assert bloodlet_gui.short_text(98_570_000_000) == "92 GB" && bloodlet_gui.size_text(98_570_000_000) == "91.8 GB"
+    assert bloodlet_gui.short_text(10_430_000) == "9.9 MB" && bloodlet_gui.short_text(10_440_000) == "10 MB"
+    assert bloodlet_gui.short_text(104_440_000) == "100 MB" && bloodlet_gui.short_text(9 * 1_048_576) == "9 MB" && bloodlet_gui.short_text(0) == "0 B"
+}
+
+/// Runs `job` as the worker does and feeds the window what comes back, as if nobody had used the trash lately.
+fn work(mut s: bloodlet_gui.State, move job: bloodlet_gui.data.Job, stop: std.sync.Atomic<bool>) needs { bloodlet_gui.data.Host } {
+    feed(mut s, move job, stop, true)
+}
+
+fn feed(mut s: bloodlet_gui.State, move job: bloodlet_gui.data.Job, stop: std.sync.Atomic<bool>, old: bool) needs { bloodlet_gui.data.Host } {
+    let events = std.sync.Channel.unbounded<bloodlet_gui.data.Event>()
+    bloodlet_gui.data.run(move job, stop, events)
+    let ends: u64 = 0
+    while events.try_recv() is .Ok(ev) {
+        if ev.ends_job() { ends += 1 }
+        match move ev {
+            .Scanned { tree, trash } => {
+                if old { for t in mut trash { t.recent = false } }
+                s.apply(.Scanned { tree: move tree, trash: move trash })
+            }
+            .Refreshed { dir, tree, trash } => {
+                if old { for t in mut trash { t.recent = false } }
+                s.apply(.Refreshed { dir, tree: move tree, trash: move trash })
+            }
+            other => s.apply(move other)
+        }
+    }
+    std.sync.Channel.release(move events)
+    assert ends == 1
+}
+
+/// Runs what the window just queued.
+fn work_queued(mut s: bloodlet_gui.State, stop: std.sync.Atomic<bool>) needs { bloodlet_gui.data.Host } {
+    for o in move std.mem.take(mut s.out) {
+        match move o {
+            .Run(job) | .Work(job) => work(mut s, move job, stop)
+            _ => {}
+        }
+    }
+}
+
+fn row_of(s: bloodlet_gui.State, tail: str) -> u64 {
+    for i in 0..s.r.trash.len() { if s.r.trash[i].item.path.ends_with(tail) { return i } }
+    s.r.trash.len()
+}
+
+test "scan, check and clean real folders: only trash goes, and the totals match a new scan" {
+    provide { World } {
+        let d = fixture()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let r = "${d.path()}\\disk"
+        disk(r)?
+        put("${d.path()}\\elsewhere", "o.bin", 100_000)?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODLET_HOME", "${d.path()}\\home")?) } {
+            let stop = std.sync.Atomic.new(false)
+            // Logged in another case than on disk, on top of a found one, outside the scan, and gone.
+            let _ = bloodlet_clean.log(bloodlet_clean.Trash { path: "$r\\LOGGED", project: "p", by: "claude" })?
+            let _ = bloodlet_clean.log(bloodlet_clean.Trash { path: "$r\\dev\\work\\web\\node_modules", by: "codex" })?
+            let _ = bloodlet_clean.log(bloodlet_clean.Trash { path: "${d.path()}\\elsewhere" })?
+            let _ = bloodlet_clean.log(bloodlet_clean.Trash { path: "$r\\never-was" })?
+            let s = bloodlet_gui.State { tab: .Folders }
+            work(mut s, .Load, stop)
+            assert !s.drives.is_empty() && s.path.value == "${s.drives[0].name}\\"
+            assert s.r.trash.len() == 3
+            s.path.set(r)
+            bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+            work_queued(mut s, stop)
+            assert s.r.rows.len() == 5 && s.r.trash.len() == 4
+            let target = row_of(s, "\\app\\target")
+            let modules = row_of(s, "\\web\\node_modules")
+            assert s.r.trash[target].item.project == "app" && s.r.trash[target].item.kind == "Rust build"
+            assert s.r.trash[target].item.logged_by == "" && s.r.trash[target].item.size >= 900_000
+            assert s.r.trash[modules].item.logged_by == "codex" && s.r.trash[modules].item.project == "web"
+            assert s.r.trash[row_of(s, "\\py\\__pycache__")].item.kind == "Python cache"
+            assert s.r.trash[row_of(s, "\\LOGGED")].item.size >= 200_000
+            // Outside the scanned folder, so it is not this one's trash.
+            assert row_of(s, "\\elsewhere") == 4
+
+            // Only what the scan itself recognised starts checked, not what somebody logged.
+            for e in s.r.trash { assert e.checked == e.item.logged_by.is_empty() }
+
+            // The merely logged folder may only be recycled; this test stops short of that.
+            for e in mut s.r.trash { e.checked = false }
+            s.r.trash[row_of(s, "\\LOGGED")].checked = true
+            bloodlet_gui.on(mut s, .Ask, mut ui.Cmds.new())
+            work_queued(mut s, stop)
+            assert s.pending.len() == 1 && s.pending[0].item.action is .Recycle
+            bloodlet_gui.on(mut s, .Dismiss, mut ui.Cmds.new())
+
+            for e in mut s.r.trash { e.checked = false }
+            s.r.trash[target].checked = true
+            s.r.trash[modules].checked = true
+            s.r.toggle(1, mut s.out)
+            s.r.toggle(2, mut s.out)
+            bloodlet_gui.on(mut s, .Ask, mut ui.Cmds.new())
+            work_queued(mut s, stop)
+            assert s.cleanable().0 == 2
+            // Between the dialog and the click it stops being a Rust project.
+            std.sys.Fs.remove("$r\\dev\\work\\app\\Cargo.toml")?
+            bloodlet_gui.on(mut s, .Confirm, mut ui.Cmds.new())
+            work_queued(mut s, stop)
+            assert s.modal is .Results && s.done.len() == 2
+            assert std.sys.Fs.exists("$r\\dev\\work\\app\\target\\debug\\a.rlib")?
+            assert !std.sys.Fs.exists("$r\\dev\\work\\web\\node_modules")?
+            assert std.sys.Fs.exists("$r\\dev\\notes\\target\\keep.txt")? && std.sys.Fs.exists("$r\\Logged\\out.bin")?
+            assert s.r.trash.len() == 3 && row_of(s, "\\web\\node_modules") == 3
+
+            // The whole of app is still open and the totals are those of the disk now, less the
+            // Cargo.toml this test removed itself.
+            assert s.r.rows.len() == 9
+            let now = bloodlet_scan.scan(r, bloodlet_scan.Progress.new())?
+            assert s.r.tree[0].node(0).files == now.node(0).files + 1
+            assert s.r.tree[0].node(0).size == now.node(0).size + 10
+
+            // The plan is used up, and cleaning it again is refused, not repeated.
+            work(mut s, .Clean { checks: s.sent.clone() }, stop)
+            assert s.done.len() == 2 && s.done[0].status is .Failed && s.done[1].status is .Failed
+        }
+    }
+}
+
+test "cleaning the scanned folder itself empties the tree" {
+    let s = loaded()
+    provide { World } {
+        s = scanned()?
+        s.r.trash[0].item.path = s.r.path.clone()
+        s.r.trash[0].checked = true
+        bloodlet_gui.on(mut s, .Ask, mut ui.Cmds.new())
+        s.apply(.Checked { checks: checks(s) })
+        bloodlet_gui.on(mut s, .Confirm, mut ui.Cmds.new())
+        s.apply(.Cleaned { done: [outcome(.Cleaned, 5)], gone: [true], unfinished: 0, recovered: [] })
+        assert s.r.tree.is_empty() && s.r.rows.is_empty() && s.r.trash.len() == 2
+        let win = open_win(s)
+        assert win.w.focused() != bloodlet_gui.list_id()
+    }
+}
+
+test "a missing folder fails with a reason, and Stop ends a scan and a clean" {
+    provide { World } {
+        let d = fixture()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        disk(d.path())?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODLET_HOME", "${d.path()}\\home")?) } {
+            let s = loaded()
+            let stop = std.sync.Atomic.new(false)
+            start(mut s, "${d.path()}\\nope")
+            work(mut s, .Scan { root: "${d.path()}\\nope" }, stop)
+            assert s.r.error.contains("nope")
+            stop.store(true, .Release)
+            start(mut s, d.path())
+            work(mut s, .Scan { root: d.path() }, stop)
+            assert s.r.tree.is_empty() && s.note.starts_with("Stopped")
+            work(mut s, .Clean { checks: [bloodlet_gui.data.Check {
+                target: bloodlet_gui.data.Target { path: "x", size: 0, files: 0 }, plan: "x", item: bloodlet_clean.Item { path: "x", action: .Delete }
+            }] }, stop)
+            assert s.done.is_empty()
+        }
+    }
+}
+
+// Layout only, without the GPU. Run with --show-output for the number; the limit is loose because
+// the machine may be busy.
+test "100k rows: time per headless frame" {
+    provide { World } {
+        let s = long(100_000)?
+        let win = open_win(s)
+        let t0 = std.sys.Clock.now()
+        for i in 0..200u64 {
+            s.r.folders.scroll = (i * 13_000).to_f64()
+            show(s, mut win)
+        }
+        let each = (std.sys.Clock.now() - t0) / 200
+        let _ = dbg("100k rows: ${each / 1000} us per frame")
+        assert each < 100_000_000
+    }
+}
+
+/// Runs what the window just queued, on both workers.
+fn settle(mut s: bloodlet_gui.State, stop: std.sync.Atomic<bool>) needs { bloodlet_gui.data.Host } {
+    while !s.out.is_empty() {
+        for o in move std.mem.take(mut s.out) {
+            match move o {
+                .Run(job) | .Work(job) | .Side(job) => work(mut s, move job, stop)
+                _ => {}
+            }
+        }
+    }
+}
+
+fn act(mut s: bloodlet_gui.State, a: bloodlet_gui.Act) { bloodlet_gui.on(mut s, .Act(a), mut ui.Cmds.new()) }
+
+/// Selects the row whose path ends in `tail`.
+fn pick(mut s: bloodlet_gui.State, tail: str) needs { std.test.Asserts } {
+    for i in 0..s.count() {
+        match s.tab {
+            .Folders => s.r.folders.sel = i
+            .Trash => s.r.trashes.sel = i
+            .Largest => s.r.bigs.sel = i
+        }
+        if (selected(s) ?? "").ends_with(tail) { return }
+    }
+    std.r#test.fail_msg("no row for $tail")
+}
+
+/// The names in the tree, in order.
+fn names(s: bloodlet_gui.State) -> str {
+    let out: Vec<str> = []
+    for r in s.r.rows {
+        let name: str = match r.leaf {
+            .Folder => if r.node == 0 { "root" } else { s.r.tree[0].name(r.node) }
+            .File(i) => s.r.file(r.node, i).name
+            .More(n) => "+$n"
+        }
+        out.push(move name)
+    }
+    std.text.join(out, " ")
+}
+
+fn info(name: str, alloc: u64) -> bloodlet_scan.FileInfo { bloodlet_scan.FileInfo { name: name.clone(), size: alloc, alloc, modified: 0 } }
+
+test "open folders list their files after the folders, bounded, and late answers for another tree are dropped" {
+    provide { World } {
+        let s = scanned()?
+        let root = s.r.tree[0].path(0)
+        assert s.out.len() == 1 && s.out[0] is .Side(.Files { .. })
+        s.apply(.Files { dir: root.clone(), files: [info("a", 5), info("b", 9)], error: "" })
+        assert names(s) == "root dev Logged py empty b a"
+        s.out = []
+        // Asked for once, not at every opening.
+        s.r.toggle(2, mut s.out)
+        s.r.toggle(2, mut s.out)
+        s.r.toggle(2, mut s.out)
+        assert s.out.len() == 1
+        let many: Vec<bloodlet_scan.FileInfo> = []
+        for i in 0..450u64 { many.push(info("f$i", i)) }
+        let node = s.r.rows[2].node
+        s.apply(.Files { dir: "$root\\Logged", files: move many, error: "" })
+        assert s.r.rows.len() == 7 + bloodlet_gui.FILES_SHOWN + 1
+        assert s.r.file(node, 0).name == "f449"
+        assert s.r.rows[3 + bloodlet_gui.FILES_SHOWN].leaf == .More(250)
+        s.r.folders.sel = 3 + bloodlet_gui.FILES_SHOWN
+        assert s.target() is .None
+        let before = s.r.rows.len()
+        s.apply(.Files { dir: "$root\\other", files: [], error: "" })
+        s.apply(.Files { dir: "x", files: [], error: "" })
+        assert s.r.rows.len() == before
+        let win = open_win(s)
+        assert win.w.slab.v.decl.len() < 700
+    }
+}
+
+test "columns sort, a second click turns the order around, and the filter lists matching folders anywhere" {
+    provide { World } {
+        let s = scanned()?
+        s.apply(.Files { dir: s.r.tree[0].path(0), files: [info("a", 5), info("b", 9)], error: "" })
+        bloodlet_gui.on(mut s, .Sort(.Name), mut ui.Cmds.new())
+        assert names(s) == "root dev empty Logged py a b"
+        bloodlet_gui.on(mut s, .Sort(.Name), mut ui.Cmds.new())
+        assert names(s) == "root py Logged empty dev b a"
+        bloodlet_gui.on(mut s, .Sort(.Size), mut ui.Cmds.new())
+        assert names(s) == "root dev Logged py empty b a"
+        s.r.filter.set("TARGET")
+        s.r.refilter(mut s.out)
+        assert names(s) == "target target" && s.r.rows[0].parent != 0
+        s.r.toggle(0, mut s.out)
+        assert names(s) == "target debug package target"
+        s.r.filter.set("no such thing")
+        s.r.refilter(mut s.out)
+        assert s.r.rows.is_empty() && s.target() is .None
+        assert s.r.trash_rows.is_empty() && s.r.big_rows.is_empty()
+        let win = open_win(s)
+        assert win.w.focused() != bloodlet_gui.list_id()
+        s.r.filter.set("")
+        s.r.refilter(mut s.out)
+        assert names(s) == "root dev Logged py empty b a"
+        // Checking all of the trash means all that is shown.
+        s.tab = .Trash
+        s.r.filter.set("potato")
+        s.r.refilter(mut s.out)
+        bloodlet_gui.on(mut s, .CheckAll, mut ui.Cmds.new())
+        assert s.checked().0 == 1
+        let acts = s.choices()
+        assert acts.len() == 7
+        for c in acts { assert c.why.is_empty() }
+    }
+}
+
+test "the menu selects its row, walks with the arrows, says why an item is off, and closes" {
+    provide { World } {
+        let s = scanned()?
+        s.out = []
+        let win = open_win(s)
+        ui.dispatch_with(mut win.w, mut s, .List { ev: .Menu { x: 200.0, y: 26.0 * 1.5 }, at: LIST }, draw, on)
+        show(s, mut win)
+        assert s.r.folders.sel == 1 && s.menu.is_some()
+        assert win.w.focused() == bloodlet_gui.menu_id()
+        let items = s.choices()
+        assert items.len() == 7 && items[4].act is .Refresh
+        press(mut s, mut win, .Up)
+        assert (s.menu ?? bloodlet_gui.Menu { x: 0.0, y: 0.0 }).at == 6
+        press(mut s, mut win, .Down)
+        press(mut s, mut win, .Down)
+        press(mut s, mut win, .Enter)
+        assert s.menu is .None && s.out.len() == 1 && s.out[0] is .Side(.Reveal { .. })
+        assert win.w.focused() == bloodlet_gui.list_id()
+
+        // Shift+F10, and the Menu key, which arrives as F10.
+        send(mut s, mut win, .Key { key: .F { n: 10 }, mods: ui.Mods { shift: true } })
+        assert s.menu.is_some() && s.r.folders.sel == 1
+        press(mut s, mut win, .Escape)
+        assert s.menu is .None && win.w.focused() == bloodlet_gui.list_id()
+        press(mut s, mut win, .F { n: 10 })
+        assert s.menu.is_some()
+        // A click beside it only closes it.
+        send(mut s, mut win, .Down { x: 900.0, y: 300.0 })
+        send(mut s, mut win, .Up { x: 900.0, y: 300.0 })
+        assert s.menu is .None && s.r.folders.sel == 1
+
+        // Clicking an item does it.
+        s.out = []
+        press(mut s, mut win, .F { n: 10 })
+        let copy = win.w.rect_of(bloodlet_gui.menu_id().child("panel").index(3)).unwrap_or(ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+        send(mut s, mut win, .Down { x: copy.x + 20.0, y: copy.y + 10.0 })
+        send(mut s, mut win, .Up { x: copy.x + 20.0, y: copy.y + 10.0 })
+        assert s.menu is .None && s.out.len() == 1 && s.out[0] is .Copy(_)
+
+        // While something is refreshed nothing can be deleted, and the item says so and does nothing.
+        s.out = []
+        send(mut s, mut win, .Key { key: .Char { ch: 'r' }, mods: ui.Mods { cmd: true } })
+        assert s.busy is .Refreshing && s.out.len() == 1
+        press(mut s, mut win, .F { n: 10 })
+        press(mut s, mut win, .End)
+        assert s.choices()[6].why.starts_with("Wait")
+        press(mut s, mut win, .Enter)
+        assert s.menu.is_some() && s.modal is .None && s.out.len() == 1
+        press(mut s, mut win, .Escape)
+        send(mut s, mut win, .Key { key: .Delete, mods: ui.Mods { shift: true } })
+        assert s.modal is .None && s.out.len() == 1
+        // F2 does nothing.
+        press(mut s, mut win, .F { n: 2 })
+        assert s.out.len() == 1 && s.menu is .None
+    }
+}
+
+test "the menu stays inside the window" {
+    provide { World } {
+        let s = scanned()?
+        let items = s.choices()
+        for x in [0.0f32, 500.0, 1059.0] {
+            for y in [160.0f32, 400.0, 699.0] {
+                let r = bloodlet_gui.menu_box(items, bloodlet_gui.Menu { x, y }, W, H)
+                assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= W && r.y + r.h <= H
+            }
+        }
+        // Low in the window it opens upwards from the click.
+        let r = bloodlet_gui.menu_box(items, bloodlet_gui.Menu { x: 100.0, y: 600.0 }, W, H)
+        assert r.y + r.h == 600.0
+    }
+}
+
+test "programs, scripts, shortcuts and installers are shown, never opened" {
+    for name in ["a.exe", "A.EXE", "a.txt.Bat", "x.lnk", "x.msi", "x.ps1", "x.py", "x.exe.", "x.exe ", "x.cmd. .", "x.url", ".js"] { assert bloodlet_gui.data.runs(name) }
+    for name in ["a.txt", "exe", "my.exe.txt", "LICENSE", "a.rs", "b, c & 'd'.jpg", ""] { assert !bloodlet_gui.data.runs(name) }
+    provide { World } {
+        let s = scanned()?
+        s.apply(.Files { dir: s.r.tree[0].path(0), files: [info("run me.exe", 5), info("read, me & 'you'.txt", 9)], error: "" })
+        s.out = []
+        pick(mut s, ".exe")
+        assert !s.why_not(.Open).is_empty() && s.why_not(.Reveal).is_empty()
+        act(mut s, .Open)
+        assert s.out.is_empty()
+        let row = s.r.folders.sel
+        let twice = bloodlet_gui.Msg.List { ev: .Down { x: 200.0, y: (row.to_f64() * 26.0 + 5.0).to_f32(), twice: true }, at: LIST }
+        bloodlet_gui.on(mut s, twice, mut ui.Cmds.new())
+        assert s.out.len() == 1 && s.out[0] is .Side(.Reveal { .. })
+        s.out = []
+        pick(mut s, ".txt")
+        act(mut s, .Open)
+        if s.out[0] is .Side(.Open { path, folder }) { assert path == "${s.r.tree[0].path(0)}\\read, me & 'you'.txt" && !folder } else { assert false }
+    }
+}
+
+test "Del and Shift+Del always ask, with Cancel focused" {
+    provide { World } {
+        let s = scanned()?
+        let win = open_win(s)
+        focus_list(mut s, mut win)
+        press(mut s, mut win, .Down)
+        for shift in [false, true] {
+            s.out = []
+            send(mut s, mut win, .Key { key: .Delete, mods: ui.Mods { shift } })
+            assert s.modal is .Checking && s.out.len() == 1
+            if s.out[0] is .Work(.Check { items, hand }) {
+                assert items.len() == 1 && items[0].path.ends_with("\\dev")
+                assert hand == .Some(if shift { bloodlet_clean.ByHand.Permanent } else { .Recycle })
+                s.apply(.Checked { checks: [bloodlet_gui.data.Check {
+                    target: items[0].clone(), plan: "p", hand: true
+                    item: bloodlet_clean.Item { path: items[0].path.clone(), action: if shift { .Delete } else { .Recycle } }
+                }] })
+            } else { assert false }
+            show(s, mut win)
+            assert win.w.focused() == bloodlet_gui.safe_id()
+            assert bloodlet_gui.modal_title(s) == if shift { "Delete permanently?" } else { "Move to the Recycle Bin?" }
+            s.out = []
+            // Held down, the key must not confirm either.
+            send(mut s, mut win, .Key { key: .Delete, mods: ui.Mods { shift } })
+            assert s.modal is .Confirm && s.out.is_empty()
+            press(mut s, mut win, .Enter)
+            assert s.modal is .None && s.out.is_empty()
+        }
+    }
+}
+
+/// The window's totals for the folder at `path` are what a new scan finds.
+fn same(s: bloodlet_gui.State, path: str) needs { bloodlet_scan.Kernel32, std.tasks.Tasks } fails { bloodlet_scan.ScanError } {
+    let now = bloodlet_scan.scan(path, bloodlet_scan.Progress.new())?
+    let at = s.r.tree[0].find(path) ?? 0
+    assert s.r.tree[0].node(at).files == now.node(0).files && s.r.tree[0].node(at).alloc == now.node(0).alloc
+}
+
+test "deleting by hand for real: totals match a new scan, a repository goes only to the bin, protected and swapped folders stay" {
+    provide { World } {
+        let d = fixture()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let r = "${d.path()}\\disk"
+        disk(r)?
+        put("$r\\dev\\notes", "big, & 'odd' \u{4e2d}.bin", 700_000)?
+        put("$r\\code\\repo\\.git", "HEAD", 10)?
+        put("$r\\code", "z.txt", 9_000)?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODLET_HOME", "$r\\home")?) } {
+            let stop = std.sync.Atomic.new(false)
+            let s = bloodlet_gui.State { tab: .Folders }
+            work(mut s, .Load, stop)
+            s.path.set(r)
+            bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+            settle(mut s, stop)
+            pick(mut s, "\\dev")
+            s.r.toggle(s.r.folders.sel, mut s.out)
+            pick(mut s, "\\notes")
+            s.r.toggle(s.r.folders.sel, mut s.out)
+            settle(mut s, stop)
+
+            // A file, whose folder is then deleted as well: nothing may be taken off twice.
+            pick(mut s, "\u{4e2d}.bin")
+            act(mut s, .Delete)
+            settle(mut s, stop)
+            assert s.pending[0].item.is_file && bloodlet_gui.modal_title(s) == "Delete permanently?"
+            bloodlet_gui.on(mut s, .Confirm, mut ui.Cmds.new())
+            settle(mut s, stop)
+            assert s.modal is .None && s.note.starts_with("Deleted big") && s.note.ends_with(" ${bloodlet_gui.size_text(s.sent[0].target.size)}") && s.sent[0].target.size >= 700_000
+            assert !std.sys.Fs.exists("$r\\dev\\notes\\big, & 'odd' \u{4e2d}.bin")?
+            for f in s.r.big { assert !f.name.starts_with("big") }
+            same(s, "$r\\dev")?
+            // The next row took the deleted one's place.
+            assert (selected(s) ?? "").contains("\\notes\\")
+            pick(mut s, "\\notes")
+            act(mut s, .Delete)
+            settle(mut s, stop)
+            bloodlet_gui.on(mut s, .Confirm, mut ui.Cmds.new())
+            settle(mut s, stop)
+            assert !std.sys.Fs.exists("$r\\dev\\notes")? && std.sys.Fs.exists("$r\\dev\\work\\app\\Cargo.toml")?
+            same(s, "$r\\dev")?
+
+            // A repository further down: asked for good, offered only the bin.
+            pick(mut s, "\\code")
+            act(mut s, .Delete)
+            settle(mut s, stop)
+            assert s.pending[0].item.repo && s.pending[0].item.action is .Recycle
+            assert bloodlet_gui.modal_title(s) == "Move to the Recycle Bin?"
+            bloodlet_gui.on(mut s, .Dismiss, mut ui.Cmds.new())
+
+            // bloodlet's own home, and a folder above it, are off in the menu and refused past it.
+            pick(mut s, "\\home")
+            assert s.why_not(.Delete) == "Protected: inside a protected folder"
+            act(mut s, .Delete)
+            assert s.out.is_empty() && s.modal is .None
+            s.guard = .None
+            act(mut s, .Delete)
+            settle(mut s, stop)
+            assert s.pending[0].item.action is .Refused && s.cleanable().0 == 0
+            bloodlet_gui.on(mut s, .Confirm, mut ui.Cmds.new())
+            assert s.modal is .Confirm && s.out.is_empty()
+            bloodlet_gui.on(mut s, .Dismiss, mut ui.Cmds.new())
+
+            // Swapped for another folder between the dialog and the click: reported, and kept.
+            pick(mut s, "\\Logged")
+            act(mut s, .Delete)
+            settle(mut s, stop)
+            std.sys.Fs.rename("$r\\Logged", "$r\\Moved")?
+            put("$r\\Logged", "new.txt", 10)?
+            bloodlet_gui.on(mut s, .Confirm, mut ui.Cmds.new())
+            settle(mut s, stop)
+            assert s.modal is .Results && s.done[0].status is .Failed
+            assert bloodlet_gui.modal_title(s) == "It is still there"
+            assert std.sys.Fs.exists("$r\\Logged\\new.txt")? && std.sys.Fs.exists("$r\\Moved\\out.bin")?
+            bloodlet_gui.on(mut s, .Dismiss, mut ui.Cmds.new())
+            pick(mut s, "\\Logged")
+
+            // Largest files: the same deletion, and the tree follows.
+            s.tab = .Largest
+            pick(mut s, "\\left-pad\\index.js")
+            act(mut s, .Delete)
+            settle(mut s, stop)
+            bloodlet_gui.on(mut s, .Confirm, mut ui.Cmds.new())
+            settle(mut s, stop)
+            assert !std.sys.Fs.exists("$r\\dev\\work\\web\\node_modules\\left-pad\\index.js")?
+            same(s, "$r\\dev")?
+        }
+    }
+}
+
+test "a deletion that stopped half way leaves the lists, and the title says so" {
+    provide { World } {
+        let s = scanned()?
+        pick(mut s, "\\dev")
+        let .Some(t) = s.target() else { assert false; return }
+        let path = t.path.clone()
+        s.sent = [bloodlet_gui.data.Check { target: t, plan: "p", hand: true, item: bloodlet_clean.Item { path: path.clone(), action: .Delete } }]
+        s.apply(.Cleaned { done: [outcome(.Failed, 5)], gone: [true], unfinished: 1, recovered: [] })
+        assert s.modal is .Results && bloodlet_gui.modal_title(s) == "It could not be deleted completely"
+        assert s.r.tree[0].find(path) is .None && s.unfinished == 1
+    }
+}
+
+test "a folder is not refreshed while a scan that holds it runs" {
+    provide { World } {
+        let s = scanned()?
+        pick(mut s, "\\dev")
+        assert s.why_not(.Refresh) == ""
+        s.scan = bloodlet_gui.Scan { root: "Q:\\other" }
+        assert s.why_not(.Refresh) == ""
+        s.scan = bloodlet_gui.Scan { root: s.r.path.clone() }
+        s.out = []
+        act(mut s, .Refresh)
+        assert s.busy is .Idle && s.out.is_empty() && s.note.starts_with("Wait until")
+    }
+}
+
+test "a link is not scanned as if it were empty, and a hardlinked file is measured once" {
+    provide { World } {
+        let d = fixture()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let r = d.path()
+        put("$r\\real", "a.bin", 700_000)?
+        cmd("mklink /J \"$r\\jump\" \"$r\\real\"")?
+        // rmdir on a junction removes only the link.
+        defer { cmd("rmdir \"$r\\jump\"") ?? () }
+        cmd("mklink /H \"$r\\real\\b.bin\" \"$r\\real\\a.bin\"")?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODLET_HOME", "$r\\home")?) } {
+            let stop = std.sync.Atomic.new(false)
+            let s = bloodlet_gui.State {}
+            scan_now(mut s, "$r\\jump", stop)
+            assert s.r.tree.is_empty() && s.r.error.contains("is a link")
+            scan_now(mut s, r, stop)
+            s.tab = .Folders
+            pick(mut s, "\\real")
+            act(mut s, .Delete)
+            settle(mut s, stop)
+            let c = s.pending[0].clone()
+            assert c.was >= 1_400_000 && c.target.size >= 700_000 && c.target.size < 800_000 && c.target.files == 2
+        }
+    }
+}
+
+test "scanning the same folder again keeps what was open and selected" {
+    provide { World } {
+        let d = fixture()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        disk(d.path())?
+        let stop = std.sync.Atomic.new(false)
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODLET_HOME", "${d.path()}\\home")?) } {
+            let s = loaded()
+            s.path.set(d.path())
+            bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+            settle(mut s, stop)
+            s.r.toggle(1, mut s.out)
+            pick(mut s, "\\work")
+            put("${d.path()}\\dev\\work\\new", "n.bin", 40_000)?
+            let was = s.r.tree[0].node(0).files
+            // What is typed meanwhile does not matter, nor does the old tree go before the new one is there.
+            s.path.set("elsewhere")
+            bloodlet_gui.on(mut s, .Rescan, mut ui.Cmds.new())
+            assert s.r.rows.len() == 7
+            settle(mut s, stop)
+            assert (selected(s) ?? "").ends_with("\\dev\\work") && s.r.rows[1].open
+            assert s.r.tree[0].node(0).files == was + 1
+        }
+    }
+}
+
+test "a finished scan closes the menu, and an interrupted deletion by hand is announced and reported" {
+    provide { World } {
+        let s = scanned()?
+        bloodlet_gui.on(mut s, .List { ev: .Menu { x: 200.0, y: 40.0 }, at: LIST }, mut ui.Cmds.new())
+        assert s.menu.is_some()
+        s.apply(.Loaded { trash: [], unfinished: 0, unfinished_by_hand: 1 })
+        assert s.menu is .None && s.refocus == .Some(bloodlet_gui.list_id()) && s.unfinished == 1
+        s.sent = [bloodlet_gui.data.Check {
+            target: bloodlet_gui.data.Target { path: "x", size: 0, files: 0 }, plan: "p", hand: true
+            item: bloodlet_clean.Item { path: "x", action: .Delete }
+        }]
+        s.apply(.Cleaned { done: [outcome(.Cleaned, 0)], gone: [true], unfinished: 1, recovered: [outcome(.Failed, 0)] })
+        // What could not be finished still counts.
+        assert s.modal is .Results && s.unfinished == 1
+    }
+}
+
+fn cmd(line: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = std.sys.Process.run(std.sys.Command.win_shell("cmd.exe", line))?
+}
+
+/// Types `path`, has it scanned and takes the result.
+fn scan_now(mut s: bloodlet_gui.State, path: str, stop: std.sync.Atomic<bool>) needs { bloodlet_gui.data.Host } {
+    s.path.set(path)
+    bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+    settle(mut s, stop)
+}
+
+/// Everything the window says of its root is what a new scan of it says.
+fn like_new(s: bloodlet_gui.State, stop: std.sync.Atomic<bool>) needs { bloodlet_gui.data.Host } {
+    let n = bloodlet_gui.State {}
+    scan_now(mut n, s.r.path, stop)
+    let (a, b) = (s.r.tree[0].node(0), n.r.tree[0].node(0))
+    assert a.files == b.files && a.alloc == b.alloc && a.dirs == b.dirs
+    assert s.r.trash.len() == n.r.trash.len() && s.r.trash_size() == n.r.trash_size()
+    for e in n.r.trash { assert s.r.trash.any({ x => x.item.path == e.item.path && x.item.size == e.item.size && x.item.found == e.item.found }) }
+    assert s.r.big.len() == n.r.big.len()
+    for f in n.r.big {
+        let path = n.r.tree[0].path(f.dir)
+        assert s.r.big.any({ x => x.name == f.name && x.alloc == f.alloc && s.r.tree[0].path(x.dir) == path })
+    }
+}
+
+test "switching roots in the middle of a scan loses and mixes nothing, and each comes back as it was left" {
+    provide { World } {
+        let d = fixture()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (a, b) = ("${d.path()}\\a", "${d.path()}\\b")
+        disk(a)?
+        put("$b\\big", "only-in-b.bin", 400_000)?
+        put("$b\\web", "package.json", 10)?
+        put("$b\\web\\node_modules", "m.js", 9_000)?
+        let s = bloodlet_gui.State { tab: .Folders }
+        s.drives = [bloodlet_gui.data.Drive { name: a.clone(), free: 1, total: 2 }]
+        s.path.set(a)
+        bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+        s.path.set(b)
+        bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+        // One scan at a time: the second waits, and the first goes on.
+        assert s.r.path == b && s.r.tree.is_empty() && s.pending(a) && s.pending(b) && s.out.len() == 1
+        s.out = []
+        s.apply(.Progress { files: 7, bytes: 7 })
+        s.now = 5_000_000_000
+        s.apply(.Scanned { tree: bloodlet_scan.scan(a, bloodlet_scan.Progress.new())?, trash: [] })
+        assert s.r.path == b && s.r.tree.is_empty() && s.r.rows.is_empty() && s.has(a) && !s.pending(a) && s.scan.root == b
+        s.out.retain { o => o is .Run(_) }
+        assert s.out.len() == 1
+        let stop = std.sync.Atomic.new(false)
+        settle(mut s, stop)
+        assert names(s) == "root big web" && s.r.trash.len() == 1
+
+        // Back to the first, by its drive button and spelled another way: no scan.
+        bloodlet_gui.on(mut s, .Drive(0), mut ui.Cmds.new())
+        assert s.out.is_empty() && s.r.path == a && names(s) == "root dev Logged py empty"
+        s.now = 65_000_000_000 + 60_000_000_000
+        assert bloodlet_gui.age(s) == "Scanned 2 min ago"
+        s.r.toggle(1, mut s.out)
+        pick(mut s, "\\work")
+        bloodlet_gui.on(mut s, .Sort(.Name), mut ui.Cmds.new())
+        pick(mut s, "\\notes")
+        settle(mut s, stop)
+        s.r.folders.scroll = 13.0
+        let was = names(s)
+        s.tab = .Largest
+        s.r.bigs.scroll = 4.0
+        s.path.set("${std.text.lower(b).replace("\\", "/")}/")
+        bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+        assert s.r.path == b && s.others.len() == 1 && s.out.is_empty() && s.r.bigs.scroll == 0.0
+        s.r.filter.set("only")
+        s.r.refilter(mut s.out)
+        assert s.r.big_rows.len() == 1
+        bloodlet_gui.on(mut s, .Drive(0), mut ui.Cmds.new())
+        assert s.r.bigs.scroll == 4.0 && s.r.filter.value.is_empty() && s.path.value == a
+        s.tab = .Folders
+        assert names(s) == was && s.r.folders.scroll == 13.0 && (selected(s) ?? "").ends_with("\\notes") && s.r.folders.by is .Name
+        bloodlet_gui.on(mut s, .Tab(.Trash), mut ui.Cmds.new())
+        s.path.set(b)
+        bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+        assert s.r.filter.value == "only"
+
+        // The shown one waits behind the other's rescan: Stop takes it off, and leaves that alone.
+        s.out = []
+        bloodlet_gui.on(mut s, .Drive(0), mut ui.Cmds.new())
+        bloodlet_gui.on(mut s, .Rescan, mut ui.Cmds.new())
+        s.path.set(b)
+        bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+        bloodlet_gui.on(mut s, .Rescan, mut ui.Cmds.new())
+        assert s.pending(a) && s.pending(b)
+        bloodlet_gui.on(mut s, .Stop, mut ui.Cmds.new())
+        assert s.pending(a) && !s.pending(b) && s.out.len() == 1
+        // Again, and the one that runs is stopped, though it is not on screen.
+        bloodlet_gui.on(mut s, .Stop, mut ui.Cmds.new())
+        assert s.out.len() == 2 && s.out[1] is .Stop
+        s.apply(.Stopped)
+        assert s.has(a) && s.has(b) && s.scan.root.is_empty()
+    }
+}
+
+test "refreshing a folder corrects every total, the trash and the largest files, in overlapping roots too" {
+    provide { World } {
+        let d = fixture()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let r = "${d.path()}\\disk"
+        disk(r)?
+        put("$r\\dev\\notes", "readme.md", 100)?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODLET_HOME", "${d.path()}\\home")?) } {
+            let _ = bloodlet_clean.log(bloodlet_clean.Trash { path: "$r\\dev\\notes", by: "codex" })?
+            let stop = std.sync.Atomic.new(false)
+            let s = bloodlet_gui.State { tab: .Folders }
+            scan_now(mut s, "$r\\dev", stop)
+            scan_now(mut s, r, stop)
+            pick(mut s, "\\dev")
+            s.r.toggle(s.r.folders.sel, mut s.out)
+            pick(mut s, "\\work")
+            s.r.toggle(s.r.folders.sel, mut s.out)
+            pick(mut s, "\\notes")
+            s.r.toggle(s.r.folders.sel, mut s.out)
+            settle(mut s, stop)
+            pick(mut s, "\\readme.md")
+            for i in 0..s.r.trash.len() { s.r.trash[i].checked = i == row_of(s, "\\work\\app\\target") }
+
+            // New folders with trash in them, a trash folder that is gone, a file that grew.
+            put("$r\\dev\\new\\app", "Cargo.toml", 10)?
+            put("$r\\dev\\new\\app\\target", ".rustc_info.json", 10)?
+            put("$r\\dev\\new\\app\\target", "lib.rlib", 2_000_000)?
+            std.sys.Fs.remove_tree("$r\\dev\\work\\web\\node_modules")?
+            put("$r\\dev\\notes", "a-first.txt", 60_000)?
+            s.now = 600_000_000_000
+            let row = s.r.folders.sel
+            let rows = s.r.rows.len()
+            pick(mut s, "\\dev")
+            act(mut s, .Refresh)
+            assert s.busy is .Refreshing && s.r.rows.len() == rows
+            s.r.folders.sel = row
+            settle(mut s, stop)
+            assert s.busy is .Idle && s.note.starts_with("Refreshed dev")
+            assert (selected(s) ?? "").ends_with("\\notes\\readme.md")
+            assert row_of(s, "\\new\\app\\target") < s.r.trash.len() && row_of(s, "\\web\\node_modules") == s.r.trash.len()
+            assert s.r.trash[row_of(s, "\\work\\app\\target")].checked && s.checked().0 == 2
+            assert s.r.trash[row_of(s, "\\new\\app\\target")].checked
+            assert bloodlet_gui.age(s) == "Scanned 10 min ago"
+            like_new(s, stop)
+            // The other root is that folder itself, so all of it is new.
+            s.path.set("$r\\dev")
+            bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+            assert s.out.is_empty() && bloodlet_gui.age(s) == "Scanned just now"
+            like_new(s, stop)
+
+            // A folder inside trash: its own trash stays part of that.
+            s.path.set(r)
+            bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+            put("$r\\dev\\work\\app\\target\\package\\js\\node_modules", "y.js", 70_000)?
+            s.r.filter.set("package")
+            s.r.refilter(mut s.out)
+            pick(mut s, "\\target\\package")
+            act(mut s, .Refresh)
+            settle(mut s, stop)
+            s.r.filter.set("")
+            s.r.refilter(mut s.out)
+            like_new(s, stop)
+
+            // Gone, with the folder it was in: the folder above goes. The refresh under a filter left only the root open.
+            pick(mut s, "\\dev")
+            s.r.toggle(s.r.folders.sel, mut s.out)
+            pick(mut s, "\\new")
+            s.r.toggle(s.r.folders.sel, mut s.out)
+            pick(mut s, "\\app")
+            std.sys.Fs.remove_tree("$r\\dev\\new")?
+            act(mut s, .Refresh)
+            settle(mut s, stop)
+            assert s.note.starts_with("new is gone") && s.r.tree[0].find("$r\\dev\\new") is .None
+            like_new(s, stop)
+
+            // A junction to another fixture took its place: a scan lists no links, and is not led there.
+            pick(mut s, "\\Logged")
+            std.sys.Fs.rename("$r\\Logged", "${d.path()}\\moved")?
+            cmd("mklink /J \"$r\\Logged\" \"${d.path()}\\moved\"")?
+            // rmdir on a junction removes only the link.
+            defer { cmd("rmdir \"$r\\Logged\"") ?? () }
+            act(mut s, .Refresh)
+            settle(mut s, stop)
+            assert s.r.tree[0].find("$r\\Logged") is .None && std.sys.Fs.exists("${d.path()}\\moved\\out.bin")?
+            like_new(s, stop)
+
+            // Stopped: nothing changes, not even when the answer was already on its way.
+            put("$r\\py", "z.bin", 80_000)?
+            pick(mut s, "\\py")
+            let files = s.r.tree[0].node(0).files
+            act(mut s, .Refresh)
+            bloodlet_gui.on(mut s, .Stop, mut ui.Cmds.new())
+            assert s.busy is .Stopping
+            s.apply(.Refreshed { dir: "$r\\py", tree: bloodlet_scan.scan("$r\\py", bloodlet_scan.Progress.new())?, trash: [] })
+            assert s.busy is .Idle && s.r.tree[0].node(0).files == files
+            s.out = []
+            // The root row scans the whole root.
+            s.r.folders.sel = 0
+            act(mut s, .Refresh)
+            assert s.busy is .Idle && s.pending(r)
+        }
+    }
+}
+
+test "a deletion reaches every root that holds it, one that is being scanned and one inside it, and the dialog has the size of now" {
+    provide { World } {
+        let d = fixture()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let r = "${d.path()}\\disk"
+        disk(r)?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODLET_HOME", "${d.path()}\\home")?) } {
+            let stop = std.sync.Atomic.new(false)
+            let s = bloodlet_gui.State { tab: .Folders }
+            scan_now(mut s, "$r\\dev\\notes\\target", stop)
+            scan_now(mut s, "$r\\dev\\notes", stop)
+            scan_now(mut s, "$r\\dev", stop)
+            scan_now(mut s, r, stop)
+            assert s.others.len() == 3
+            // Its rescan has already counted the folder when that is deleted.
+            bloodlet_gui.on(mut s, .Rescan, mut ui.Cmds.new())
+            s.out = []
+            let late = bloodlet_scan.scan(r, bloodlet_scan.Progress.new())?
+            pick(mut s, "\\dev")
+            s.r.toggle(s.r.folders.sel, mut s.out)
+            pick(mut s, "\\notes")
+            put("$r\\dev\\notes", "more.bin", 600_000)?
+            act(mut s, .Delete)
+            settle(mut s, stop)
+            assert s.pending[0].target.size >= 620_000 && s.pending[0].was < 100_000 && s.pending[0].target.files == 3
+            bloodlet_gui.on(mut s, .Confirm, mut ui.Cmds.new())
+            settle(mut s, stop)
+            assert s.modal is .None && !std.sys.Fs.exists("$r\\dev\\notes")?
+            // The root that was deleted, and the one inside it, are gone.
+            assert s.others.len() == 1 && s.others[0].path == "$r\\dev"
+            s.apply(.Scanned { tree: move late, trash: [] })
+            settle(mut s, stop)
+            assert s.r.tree[0].find("$r\\dev\\notes") is .None
+            same(s, r)?
+
+            // A file, deleted in the larger root, that the smaller one shows too.
+            s.tab = .Largest
+            pick(mut s, "\\left-pad\\index.js")
+            act(mut s, .Delete)
+            settle(mut s, stop)
+            bloodlet_gui.on(mut s, .Confirm, mut ui.Cmds.new())
+            settle(mut s, stop)
+            same(s, r)?
+            s.path.set("$r\\dev")
+            bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+            assert s.out.is_empty() && s.r.path == "$r\\dev"
+            like_new(s, stop)
+        }
+    }
+}
+
+test "too many folders in memory: the scan shown longest ago is forgotten, and said so" {
+    provide { World } {
+        let d = fixture()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        disk(d.path())?
+        let stop = std.sync.Atomic.new(false)
+        let s = bloodlet_gui.State { tab: .Folders }
+        for name in ["py", "Logged", "dev"] { scan_now(mut s, "${d.path()}\\$name", stop) }
+        s.path.set("${d.path()}\\py")
+        bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+        // py has two folders, dev most of them.
+        s.trim(s.others[1].tree[0].len().to_u64() + 2)
+        assert s.others.len() == 1 && s.r.path.ends_with("py") && s.others[0].path.ends_with("dev")
+        assert s.note.contains("\\Logged ")
+        s.trim(0)
+        assert s.others.is_empty() && !s.r.tree.is_empty()
+    }
+}
+
+test "trash inside other trash is counted once" {
+    let s = loaded()
+    s.r.trash.push(bloodlet_gui.Entry { item: bloodlet_gui.data.Trash { path: "D:\\OUT", project: "", kind: "", size: 7 * GB, modified: 0 } })
+    s.r.trash.push(bloodlet_gui.Entry { item: bloodlet_gui.data.Trash { path: "D:\\out-2", project: "", kind: "", size: GB, modified: 0 } })
+    s.r.refilter(mut s.out)
+    assert s.r.trash_size() == (88 + 61 + 7 + 1) * GB
+    bloodlet_gui.on(mut s, .CheckAll, mut ui.Cmds.new())
+    assert s.checked().0 == 5 && s.checked().1 == s.r.trash_size()
+}
+
+test "choices in the trash list stay after a new scan, on another drive and on the other page" {
+    provide { World } {
+        let d = fixture()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let r = "${d.path()}\\disk"
+        disk(r)?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODLET_HOME", "${d.path()}\\home")?) } {
+            let _ = bloodlet_clean.log(bloodlet_clean.Trash { path: "$r\\Logged", by: "codex" })?
+            let stop = std.sync.Atomic.new(false)
+            let s = bloodlet_gui.State {}
+            scan_now(mut s, r, stop)
+            let (found, logged) = ("\\app\\target", "\\Logged")
+            assert s.r.trash[row_of(s, found)].checked && !s.r.trash[row_of(s, logged)].checked
+            s.r.trash[row_of(s, found)].checked = false
+            s.r.trash[row_of(s, logged)].checked = true
+            bloodlet_gui.on(mut s, .Rescan, mut ui.Cmds.new())
+            settle(mut s, stop)
+            assert !s.r.trash[row_of(s, found)].checked && s.r.trash[row_of(s, logged)].checked
+            scan_now(mut s, "$r\\dev", stop)
+            bloodlet_gui.on(mut s, .Tree, mut ui.Cmds.new())
+            assert s.tab is .Folders
+            bloodlet_gui.on(mut s, .Tab(.Trash), mut ui.Cmds.new())
+            scan_now(mut s, r, stop)
+            assert !s.r.trash[row_of(s, found)].checked && s.r.trash[row_of(s, logged)].checked
+        }
+    }
+}
+
+test "the rings: an arc and its row mark each other, a click opens a folder and the middle leads back, a right-click asks for that folder" {
+    provide { World } {
+        let d = fixture()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        disk(d.path())?
+        let stop = std.sync.Atomic.new(false)
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODLET_HOME", "${d.path()}\\home")?) } {
+            let s = bloodlet_gui.State {}
+            scan_now(mut s, d.path(), stop)
+            let win = open_win(s)
+            let row = s.r.trash_rows.find_index({ i => s.r.trash[i].item.path.ends_with("\\app\\target") }) ?? 99
+            let node = s.r.trash[s.r.trash_rows[row]].item.node ?? 0
+            let f = bloodlet_gui.frame(s, W, H)
+            assert s.r.arcs.any({ a => a.what == (.Trash(node)) })
+            let a = s.r.arcs.find({ a => a.what == (.Trash(node)) }) ?? s.r.arcs[0]
+            let mid = f.r * ((bloodlet_gui.rings.INNER[a.ring] + bloodlet_gui.rings.OUTER[a.ring]) / 2.0).to_f32()
+            let way = (a.from + a.span / 2.0).to_f32()
+            let (x, y) = (f.x + mid * std.f32.cos(way), f.y + mid * std.f32.sin(way))
+            send(mut s, mut win, .Move { x, y })
+            assert s.over == .Arc(.Trash(node)) && s.marked() == .Some(row)
+            // The other way around.
+            send(mut s, mut win, .Move { x: f.list.x + 60.0, y: f.list.y + 54.0 * row.to_f32() + 10.0 })
+            assert s.over is .Row && s.r.trashes.sel == row
+            assert (s.pointed() ?? s.r.arcs[0]).what == (.Trash(node))
+            // A right-click is about the folder at the pointer.
+            ui.dispatch_with(mut win.w, mut s, .RingMenu { what: .Trash(node), x, y }, draw, on)
+            show(s, mut win)
+            assert s.menu.is_some() && (selected(s) ?? "").ends_with("\\app\\target")
+            press(mut s, mut win, .Escape)
+
+            // Into the folder and out again; the list of trash stays whole.
+            let before = s.r.trash_rows.len()
+            let dev = s.r.tree[0].find("${d.path()}\\dev") ?? 0
+            bloodlet_gui.on(mut s, .Ring(.On(.Folder(dev))), mut ui.Cmds.new())
+            assert s.r.middle == dev && s.r.trash_rows.len() == before
+            assert !s.r.arcs.any({ c => c.what.node() == dev && c.what is .Folder(_) })
+            show(s, mut win)
+            send(mut s, mut win, .Down { x: f.x, y: f.y })
+            assert s.r.middle == 0 && s.r.zoom.is_empty()
+
+            // Ctrl+2 and Ctrl+1 change the page.
+            send(mut s, mut win, .Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } })
+            assert s.tab is .Folders
+            send(mut s, mut win, .Key { key: .Char { ch: '1' }, mods: ui.Mods { cmd: true } })
+            assert s.tab is .Trash
+
+            // A click on a row checks it.
+            let was = s.r.trash[s.r.trash_rows[row]].checked
+            send(mut s, mut win, .Down { x: f.list.x + 60.0, y: f.list.y + 54.0 * row.to_f32() + 10.0 })
+            assert s.r.trash[s.r.trash_rows[row]].checked == !was
+        }
+    }
+}
+
+fn bare(p: str) -> bloodlet_gui.data.Target { bloodlet_gui.data.Target { path: p.clone(), size: 1, files: 1 } }
+
+test "the rings go back to the root when the folder in the middle, or the whole root, is deleted" {
+    provide { World } {
+        let d = fixture()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let r = "${d.path()}\\disk"
+        disk(r)?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODLET_HOME", "${d.path()}\\home")?) } {
+            let stop = std.sync.Atomic.new(false)
+            let s = bloodlet_gui.State {}
+            scan_now(mut s, r, stop)
+            let dev = s.r.tree[0].find("$r\\dev") ?? 0
+            bloodlet_gui.on(mut s, .Ring(.On(.Folder(dev))), mut ui.Cmds.new())
+            assert s.r.middle == dev
+            s.apply(.Vanished { path: "$r\\dev" })
+            assert s.r.middle == 0 && s.r.zoom.is_empty() && !s.r.arcs.is_empty()
+
+            scan_now(mut s, r, stop)
+            bloodlet_gui.on(mut s, .Ring(.On(.Folder(s.r.tree[0].find("$r\\dev") ?? 0))), mut ui.Cmds.new())
+            assert !s.r.zoom.is_empty()
+            bloodlet_gui.on(mut s, .Tree, mut ui.Cmds.new())
+            s.r.folders.sel = 0
+            act(mut s, .Delete)
+            work_queued(mut s, stop)
+            assert s.modal is .Confirm && s.pending.len() == 1 && s.pending[0].item.path == r
+            bloodlet_gui.on(mut s, .Confirm, mut ui.Cmds.new())
+            work_queued(mut s, stop)
+            assert s.r.tree.is_empty() && s.r.zoom.is_empty()
+            bloodlet_gui.on(mut s, .Tab(.Trash), mut ui.Cmds.new())
+            let win = open_win(s)
+            press(mut s, mut win, .Backspace)
+            bloodlet_gui.on(mut s, .Ring(.Middle), mut ui.Cmds.new())
+        }
+    }
+}
+
+test "installed programs are not listed, and what was used lately or logged since the last scan, does not start checked" {
+    provide { World } {
+        let d = fixture()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let r = "${d.path()}\\disk"
+        disk(r)?
+        for dir in ["$r\\App\\resources\\app", "$r\\nodejs\\node_modules\\npm"] {
+            put(dir, "package.json", 10)?
+            put("$dir\\node_modules", "x.js", 5_000)?
+        }
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODLET_HOME", "${d.path()}\\home")?) } {
+            let stop = std.sync.Atomic.new(false)
+            let s = bloodlet_gui.State {}
+            s.path.set(r)
+            bloodlet_gui.on(mut s, .Scan, mut ui.Cmds.new())
+            for o in move std.mem.take(mut s.out) { if move o is .Run(job) { feed(mut s, move job, stop, false) } }
+            assert s.r.trash.len() > 0 && s.checked().0 == 0
+
+            let s = bloodlet_gui.State {}
+            scan_now(mut s, r, stop)
+            assert row_of(s, "\\resources\\app\\node_modules") == s.r.trash.len()
+            assert row_of(s, "\\npm\\node_modules") == s.r.trash.len()
+            assert s.r.trash[row_of(s, "\\web\\node_modules")].checked && s.r.trash[row_of(s, "\\app\\target")].checked
+
+            // Now only the log vouches for it, and nobody chose it.
+            let _ = bloodlet_clean.log(bloodlet_clean.Trash { path: "$r\\dev\\work\\app\\target", by: "codex" })?
+            std.sys.Fs.remove("$r\\dev\\work\\app\\target\\.rustc_info.json")?
+            std.sys.Fs.remove("$r\\dev\\work\\app\\Cargo.toml")?
+            bloodlet_gui.on(mut s, .Rescan, mut ui.Cmds.new())
+            settle(mut s, stop)
+            assert s.r.trash[row_of(s, "\\app\\target")].item.logged_by == "codex" && !s.r.trash[row_of(s, "\\app\\target")].checked
+        }
+    }
+}
+
+test "trash inside a logged folder is cleaned before that folder, so it goes for good as the page says" {
+    provide { World } {
+        let d = fixture()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let r = "${d.path()}\\disk"
+        disk(r)?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODLET_HOME", "${d.path()}\\home")?) } {
+            let stop = std.sync.Atomic.new(false)
+            let s = bloodlet_gui.State {}
+            let _ = bloodlet_clean.log(bloodlet_clean.Trash { path: "$r\\dev\\work", by: "codex" })?
+            scan_now(mut s, r, stop)
+            for e in mut s.r.trash { e.checked = e.item.path.contains("\\work") }
+            bloodlet_gui.on(mut s, .Ask, mut ui.Cmds.new())
+            assert bloodlet_gui.modal_title(s) == "Checking what can be cleaned"
+            work_queued(mut s, stop)
+            assert s.pending.len() == 3 && s.pending[0].item.action is .Delete && s.pending[1].item.action is .Delete && s.pending[2].item.action is .Recycle
+        }
+    }
+}
+
+test "thousands of cleaned items leave the lists in one go" {
+    provide { World } {
+        let s = scanned()?
+        s.tab = .Trash
+        let trash: Vec<bloodlet_gui.data.Trash> = []
+        for i in 0..4000 { trash.push(bloodlet_gui.data.Trash { path: "D:\\p$i\\__pycache__", project: "", kind: "Python cache", size: 1, modified: 0, found: true }) }
+        s.r.set_trash(move trash)
+        s.r.refilter(mut s.out)
+        s.out = []
+        bloodlet_gui.on(mut s, .Ask, mut ui.Cmds.new())
+        s.apply(.Checking { path: "x" })
+        assert bloodlet_gui.modal_title(s) == "Checking 1 of 4,000"
+        s.apply(.Checked { checks: checks(s) })
+        bloodlet_gui.on(mut s, .Confirm, mut ui.Cmds.new())
+        let done: Vec<bloodlet_clean.Outcome> = []
+        for i in 0..4000 { done.push(outcome(if i == 7 { .Failed } else { .Cleaned }, 1)) }
+        let t = std.sys.Clock.now()
+        s.apply(.Cleaned { gone: done.map({ _ => false }), unfinished: 0, done: move done, recovered: [] })
+        // It took minutes when each item laid everything out again.
+        assert std.sys.Clock.now() - t < 5_000_000_000
+        assert s.r.trash.len() == 1 && s.r.trash[0].item.path == s.sent[7].target.path && !s.r.trash[0].checked
+    }
+}
+
+test "a filter says how many checked rows it hides, and goes with a change of page" {
+    let s = loaded()
+    bloodlet_gui.on(mut s, .Tab(.Trash), mut ui.Cmds.new())
+    bloodlet_gui.on(mut s, .CheckAll, mut ui.Cmds.new())
+    assert s.hidden() == 0
+    s.r.filter.set("potato")
+    s.r.refilter(mut s.out)
+    assert s.r.trash_rows.len() == 1 && s.checked().0 == 3 && s.hidden() == 2
+    bloodlet_gui.on(mut s, .Tree, mut ui.Cmds.new())
+    assert s.r.filter.value.is_empty() && s.r.trash_rows.len() == 3
+    s.r.filter.set("potato")
+    // The two lists of the Tree page share it.
+    bloodlet_gui.on(mut s, .Tab(.Largest), mut ui.Cmds.new())
+    assert s.r.filter.value == "potato"
+    bloodlet_gui.on(mut s, .Tab(.Trash), mut ui.Cmds.new())
+    assert s.r.filter.value.is_empty() && s.hidden() == 0
+}
+
+/// The names in the trash list, in order.
+fn trash_names(s: bloodlet_gui.State) -> str { std.text.join(s.r.trash.map({ e => e.name.clone() }), " ") }
+
+test "a search on the Cleaner page leaves the folders open that were open in the tree" {
+    provide { World } {
+        let s = scanned()?
+        s.r.toggle(1, mut s.out)
+        let was = names(s)
+        bloodlet_gui.on(mut s, .Tab(.Trash), mut ui.Cmds.new())
+        for text in ["tar", "target"] {
+            s.r.filter.set(text)
+            s.r.refilter(mut s.out)
+        }
+        bloodlet_gui.on(mut s, .Tree, mut ui.Cmds.new())
+        assert names(s) == was && was.contains("notes")
+    }
+}
+
+test "rows with the same two folders are told apart, by name sorts what the rows show, and a row says what it is" {
+    let s = loaded()
+    let trash: Vec<bloodlet_gui.data.Trash> = []
+    for p in ["Z:\\alpha\\target", "D:\\b\\src-tauri\\target", "D:\\a\\src-tauri\\target", "D:\\x\\site\\rich\\bin", "D:\\y\\site\\rich\\bin", "D:\\target"] {
+        trash.push(bloodlet_gui.data.Trash { path: p.clone(), project: "", kind: "", size: 1, modified: 0 })
+    }
+    s.r.set_trash(move trash)
+    assert trash_names(s) == "alpha/target b/src-tauri/target a/src-tauri/target x/…/rich/bin y/…/rich/bin D:\\target"
+    s.tab = .Trash
+    bloodlet_gui.on(mut s, .Sort(.Name), mut ui.Cmds.new())
+    assert trash_names(s) == "a/src-tauri/target alpha/target b/src-tauri/target D:\\target x/…/rich/bin y/…/rich/bin"
+
+    let t = bloodlet_gui.data.Trash { path: "D:\\work\\out", project: "scraper", kind: "Exports", size: 1, modified: 0, logged_by: "codex" }
+    assert bloodlet_gui.about(t, 0) == "Exports, scraper, logged by codex, used today"
+    assert bloodlet_gui.about(bloodlet_gui.data.Trash { project: "Work", kind: "", ..t.clone() }, 0) == "Logged by codex, used today"
+    assert bloodlet_gui.about(bloodlet_gui.data.Trash { path: "D:\\scraper\\target", kind: "Rust build", logged_by: "", found: true, ..t.clone() }, 0) == "Rust build, used today"
+}
+
+test "a folder that is nearly all one folder gives way to that one in the rings, and the way back skips it" {
+    provide { World } {
+        let d = fixture()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let r = "${d.path()}\\disk"
+        disk("$r\\Users\\me")?
+        put("$r\\Users\\Public\\p", "Cargo.toml", 10)?
+        put("$r\\Users\\Public\\p\\target", ".rustc_info.json", 9_000)?
+        put("$r\\Games\\only", "g.bin", 900_000)?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODLET_HOME", "${d.path()}\\home")?) } {
+            let stop = std.sync.Atomic.new(false)
+            let s = bloodlet_gui.State {}
+            scan_now(mut s, r, stop)
+            let users = s.r.tree[0].find("$r\\Users") ?? 0
+            let me = s.r.tree[0].find("$r\\Users\\me") ?? 0
+            let games = s.r.tree[0].find("$r\\Games") ?? 0
+            assert s.r.arcs.any({ a => a.ring == 0 && a.what == (.Folder(me)) }) && !s.r.arcs.any({ a => a.what == (.Folder(users)) })
+            assert s.arc_name(me) == "Users/me"
+            // Without trash in it there is nothing to show inside.
+            assert s.r.arcs.any({ a => a.what == (.Folder(games)) })
+            // No trash got lost on the way.
+            let red: u64 = 0
+            for a in s.r.arcs { if a.what.is_red() { red += a.size } }
+            assert red == s.r.trash_size()
+            bloodlet_gui.on(mut s, .Ring(.On(.Folder(me))), mut ui.Cmds.new())
+            assert s.r.middle == me && s.r.back() == 0
+            bloodlet_gui.on(mut s, .Ring(.Middle), mut ui.Cmds.new())
+            assert s.r.middle == 0 && s.r.zoom.is_empty()
+        }
+    }
+}
+
+test "the trash list stops at whole rows, also under a slow wheel, and a drive that was picked takes the arrow keys" {
+    let s = loaded()
+    let trash: Vec<bloodlet_gui.data.Trash> = []
+    for i in 0..40 { trash.push(bloodlet_gui.data.Trash { path: "C:\\p$i\\target", project: "", kind: "", size: 1, modified: 0 }) }
+    s.logged = move trash
+    s.tab = .Trash
+    let win = open_win(s)
+    ui.dispatch_with(mut win.w, mut s, .Drive(0), draw, on)
+    show(s, mut win)
+    assert win.w.focused() == bloodlet_gui.trash_id()
+    press(mut s, mut win, .Down)
+    assert s.r.trashes.sel == 1 && s.over is .Row
+    let f = bloodlet_gui.frame(s, W, H)
+    let (x, y) = (f.list.x + 60.0, f.list.y + 10.0)
+    send(mut s, mut win, .Wheel { x, y, dx: 0.0, dy: 24.0 })
+    assert s.scroll(f.list.h) == 54.0
+    for _ in 0..5 { send(mut s, mut win, .Wheel { x, y, dx: 0.0, dy: 5.0 }) }
+    assert s.scroll(f.list.h) == 108.0
+    // The row at the pointer is the one that is drawn there.
+    send(mut s, mut win, .Move { x, y })
+    assert s.r.trashes.sel == 2
+}
+
+test "a protected path in the menu gets a line of its own" {
+    assert bloodlet_gui.why_lines("Protected: contains the protected folder c:\\users\\me") == ("Protected: contains the protected folder", "c:\\users\\me")
+    assert bloodlet_gui.why_lines("Wait until bloodlet is done") == ("Wait until bloodlet is done", "")
+}
